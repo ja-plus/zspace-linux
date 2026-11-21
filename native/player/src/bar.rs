@@ -69,8 +69,8 @@ const HDR_OPTS: &[(&str, &str)] = &[
 ];
 /// HDR/杜比页底部的实话。三个模式在这台引擎上能做的只有「换输出 + 保硬件解码」，
 /// 真正的 HDR 直通要 VLC 4 + libplacebo，属于换引擎的事。
-const HDR_NOTE: &str = "本机引擎为 VLC 3：两种增强模式切到 GL 输出并保留硬件解码，\
-画面仍转换为 SDR 显示（无 HDR 直通）";
+const HDR_NOTE: &str = "本机引擎（VLC 3）缺 libplacebo，HDR/Dolby Vision 无法正确显示：\
+两种增强模式只是切到 GL 输出并保留硬解，颜色仍会偏";
 const DECODE_OPTS: &[(&str, &str)] = &[
     ("硬解码", "利用电脑自身的硬件来进行解码。优点是效率高、功耗低，适合大部分视频文件"),
     ("软解码", "通过软件进行解码。优点是支持的视频格式多，对画质和音效的支持更好，但CPU占用较高"),
@@ -250,6 +250,9 @@ pub struct ControlBar {
     hover: Option<Btn>,
     /// 弹层里鼠标悬停的行号（官方 item:hover）
     menu_hover: Option<usize>,
+    /// 弹层列表的滚动偏移（像素）与上限，重绘时按内容算出
+    scroll: f64,
+    scroll_max: f64,
     /// 设置面板当前分组（0..8）
     page: usize,
     /// 图像调节滑杆轨道：`(项号, x0, x1)`，重绘时刷新，拖拽时按它换算取值
@@ -337,6 +340,8 @@ impl ControlBar {
             icons: IconSet::load(),
             hover: None,
             menu_hover: None,
+            scroll: 0.0,
+            scroll_max: 0.0,
             page: 0,
             slider_tracks: Vec::new(),
             menu_drag: None,
@@ -369,6 +374,41 @@ impl ControlBar {
     /// 当前打开的弹层类型；没开时是 None。
     pub fn menu_kind(&self) -> Option<MenuKind> {
         self.menu.as_ref().map(|m| m.kind)
+    }
+
+    /// 列表右侧的细滚动条：只在内容超出可视区时出现。
+    /// 官方弹层没这个控件（它是 Qt 的 QScrollArea），这里按同样的观感补一条 3px 的。
+    fn draw_scrollbar(&self, ctx: &Context, mw: f64, top: f64, visible: f64, total: f64) {
+        let x = mw - 6.0;
+        ctx.new_path();
+        style::rounded_rect(ctx, x, top + 2.0, 3.0, visible - 4.0, 1.5);
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+        let _ = ctx.fill();
+        let thumb_h = ((visible - 4.0) * visible / total).max(18.0);
+        let travel = (visible - 4.0) - thumb_h;
+        let t = if self.scroll_max > 0.0 {
+            (self.scroll / self.scroll_max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ctx.new_path();
+        style::rounded_rect(ctx, x, top + 2.0 + travel * t, 3.0, thumb_h, 1.5);
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+        let _ = ctx.fill();
+    }
+
+    /// 滚轮：列表滚不动就返回 false，交给上层忽略。
+    pub fn on_menu_wheel(&mut self, conn: &RustConnection, delta: f64) -> bool {
+        if self.menu.is_none() || self.scroll_max <= 0.0 {
+            return false;
+        }
+        let next = (self.scroll + delta).clamp(0.0, self.scroll_max);
+        if (next - self.scroll).abs() < 0.5 {
+            return false;
+        }
+        self.scroll = next;
+        self.draw_menu(conn);
+        true
     }
 
     /// 弹层窗口里的鼠标移动：更新 hover 行并重绘；拖动图像调节滑杆时返回新值。
@@ -771,9 +811,24 @@ impl ControlBar {
                 .height(mh as u32),
         );
         self.menu_hover = None;
+        self.scroll = 0.0;
         self.page = 0;
         if kind == MenuKind::More {
             eprintln!("[bar] 设置面板打开（{}x{}）", PANEL_W, PANEL_H);
+        }
+        // 列表类弹层记一行实际标签，排查「全是字幕一/二」和条数时看这一行
+        match kind {
+            MenuKind::Subtitle => eprintln!(
+                "[bar] 字幕弹层 {} 项：{:?}",
+                items.len(),
+                items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+            ),
+            MenuKind::Audio => eprintln!(
+                "[bar] 音轨弹层 {} 项：{:?}",
+                items.len(),
+                items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
+            ),
+            _ => {}
         }
         self.menu = Some(MenuState { kind, items, w: mw, h: mh });
         let _ = conn.map_window(self.menu_win);
@@ -818,12 +873,36 @@ impl ControlBar {
                 self.draw_config(&ctx, &snap, mw, mh);
             } else {
                 let items = self.menu.as_ref().map(|m| m.items.clone()).unwrap_or_default();
-                let mut y = POPUP_PAD;
+                let mut top = POPUP_PAD;
                 if kind == MenuKind::Subtitle {
-                    y = self.draw_sub_header(&ctx, mw);
+                    top = self.draw_sub_header(&ctx, mw);
                 }
+                // 可见区：标题栏/搜索条以下到容器底，留 8px 内边距
+                let bottom = mh as f64 - POPUP_PAD;
+                let visible = (bottom - top).max(1.0);
+                let total: f64 = items.iter().map(row_h).sum();
+                self.scroll_max = (total - visible).max(0.0);
+                if self.scroll > self.scroll_max {
+                    self.scroll = self.scroll_max;
+                }
+                if self.scroll < 0.0 {
+                    self.scroll = 0.0;
+                }
+                // 只在这个矩形里画，超出的部分被裁掉（以前是直接画出弹层外）
+                ctx.save().ok();
+                ctx.rectangle(0.0, top, mw as f64, visible);
+                let _ = ctx.clip();
+                let mut y = top - self.scroll;
                 for (i, it) in items.iter().enumerate() {
                     let h = row_h(it);
+                    // 完全在可视区外的行不用画
+                    if y + h < top {
+                        y += h;
+                        continue;
+                    }
+                    if y > bottom {
+                        break;
+                    }
                     let hovered = self.menu_hover == Some(i);
                     if hovered {
                         ctx.new_path();
@@ -861,12 +940,22 @@ impl ControlBar {
                             style::SUB_FG,
                         );
                     }
-                    self.menu_hits.push(Hit {
-                        rect: (6, y as i16, (mw - 12) as i16, h as i16),
-                        btn: Btn::MenuItem,
-                        index: i,
-                    });
+                    // 命中区也要裁：半截露出来的行只在下半部分可点，
+                    // 否则点到标题栏/搜索条上会误选中第一行
+                    let vis_top = y.max(top);
+                    let vis_bot = (y + h).min(bottom);
+                    if vis_bot > vis_top {
+                        self.menu_hits.push(Hit {
+                            rect: (6, vis_top as i16, (mw - 12) as i16, (vis_bot - vis_top) as i16),
+                            btn: Btn::MenuItem,
+                            index: i,
+                        });
+                    }
                     y += h;
+                }
+                ctx.restore().ok();
+                if self.scroll_max > 0.0 {
+                    self.draw_scrollbar(&ctx, mw as f64, top, visible, total);
                 }
             }
         }

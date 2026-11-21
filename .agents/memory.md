@@ -2251,3 +2251,36 @@ Bash 调用里。
   真载荷（构建输出 Installed-Size 42 万 KiB 量级即可判定非假载荷；假载荷只有 188 KiB）。
 - 打包照旧要跳出沙箱 + `env -u BASH_ENV -u 'BASH_FUNC_rm%%' …`。
 - 安装：`sudo dpkg -i build/…native.101-1_amd64.deb`；回退到 native.100 同理。
+
+## 2026-11-21 字幕弹层：滚动/语言名/索引映射；杜比颜色定论
+
+- 背景：用户三条反馈——字幕多了没滚动条、字幕名全是「字幕一/二」、杜比模式颜色还是不对。
+- 决定/结论：
+  1. **滚动**：列表弹层（字幕/音轨/选集/码速）超出 320×360 时裁剪绘制 + 右侧 3px
+     滚动条 + 滚轮翻页（60px/格）。滚轮事件必须**无条件吞掉**——只有"真的滚动了"
+     才 continue 时，滚到顶/底会漏下去当普通点击，表现为"滚到底顺手选中一行"。
+  2. **语言名**：`12/2` 的语言在 `tags.language`（`chi`/`eng`/`jpn`），以前只看顶层
+     `label/name/title/language`，全空就退化成「字幕 N」。新增 `src/lang.rs`
+     （约 55 个语言码 → 中文名）+ `tags.title` 优先 + 重名加序号 + 文件名兜底。
+  3. **索引映射（真 bug）**：弹层传的是列表行号，但上行 `11/2` 和 `load_nas_subtitle`
+     要的是 NAS `subtitle_list[].index`（实测 5/6/7…）。所以选字幕一直没生效、
+     选中态 radio 也永远不亮（拿位置比 index）。现在行号 → index 在 main 里换算。
+  4. **杜比颜色：确认为引擎能力问题，不是开关**。证据两条：
+     - VLC 3 的 gl 插件里有原话「VLC needs to be built with support for libplacebo
+       in order to display wide gamut or HDR signals correctly.」
+     - 新增 `selftest/measure_vout_colors.py`：六色静态色块对比 兼容模式 vs 杜比模式(gl)，
+       **六个色块通道差全 0** → vout=gl 只换管线，不改色彩，HDR 片源照样偏。
+     面板底部文案改成「缺 libplacebo，两种增强模式只是切 GL 输出并保留硬解，颜色仍会偏」，
+     不再暗示「转换为 SDR」（VLC 3 根本不做 HDR→SDR 映射）。
+- 可选的真正修法（待拍板）：
+  - **A. ffmpeg + libplacebo 管道**：本机 ffmpeg 6.1.5 带 libplacebo/tonemap，Vulkan(Intel)
+    也在，已实测 `-vf libplacebo=tonemapping=bt.2446a` 能跑。代价：开增强模式时
+    CPU 转码、seek 需重启 ffmpeg（会破坏刚做的本地 seek）、内嵌音轨/字幕切换受影响。
+  - **B. 换 VLC 4 + libplacebo 运行时**：包体 +50MB 量级，3–5 人日。
+  - **C. 维持现状**（只播 SDR）。
+- 证据：`run_subtitles.py` 7/7（14 条多语言字幕：标签正确、滚动条在、滚到底点最后一行
+  → NAS index 18）；回归 run_selftest 52/52、run_settings 16/16、run_seek 8/8、
+  run_continuity 9/9、cargo test 19/19。
+- 自测踩坑：假窗口坐标不能靠公式算（WM 会挪窗口，弹层居中公式也算偏过 92px），
+  一律 `xwininfo -root -children` 按尺寸找窗口；`xdotool mousemove` 要加 `--sync`，
+  否则 click 可能打在旧位置（表现为"点了 A 行选到 B 行"）。

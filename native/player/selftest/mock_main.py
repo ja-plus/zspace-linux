@@ -356,6 +356,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--media-dir", required=True)
     parser.add_argument("--media", required=True)
+    parser.add_argument("--sub-count", type=int, default=1,
+                        help="12/2 下发多少条字幕（每条带 tags.language，用于测滚动与语言名）")
     parser.add_argument("--port", type=int, default=13612)
     parser.add_argument("--http-port", type=int, default=0)
     parser.add_argument("--close-after", type=float, default=22.0)
@@ -403,17 +405,33 @@ def main():
             "history": {},
         },
     }
+    # 常见语言按顺序循环，够测「中文/英文/日语…」的映射与重名去重
+    LANG_POOL = ["chi", "eng", "jpn", "kor", "fre", "ger", "spa", "rus",
+                 "ita", "por", "ara", "tha", "vie", "chi", "eng", "jpn"]
+
+    def many_subs():
+        n = max(1, args.sub_count)
+        out = []
+        for k in range(n):
+            lang = LANG_POOL[k % len(LANG_POOL)]
+            item = {
+                "index": 5 + k, "codec_name": "subrip", "codec_type": "subtitle",
+                "tags": {"language": lang},
+                "url": "/splay/TESTSECRET/sub-chi.srt", "path": "",
+                "hash": f"sub{k}", "extraction": 0, "support_switch": True,
+                "external": True, "data_source": 2,
+            }
+            # 第一条保留标题，验证 title 优先于语言名
+            if k == 0 and n > 1:
+                item["tags"]["title"] = "外挂字幕"
+            out.append(item)
+        return out
+
     srv.subtitle_msg = lambda: {
         "server": {"ip": "127.0.0.1", "port": args.port},
         "f_type": "12", "s_type": "2", "code": 200,
         "file_path": "/video/" + args.media,
-        "subtitleList": [{
-            "index": 5, "codec_name": "subrip", "codec_type": "subtitle",
-            "tags": {"language": "chi", "title": "外挂字幕"},
-            "url": "/splay/TESTSECRET/sub-chi.srt", "path": "",
-            "hash": "ext5", "extraction": 0, "support_switch": True,
-            "external": True, "data_source": 2,
-        }],
+        "subtitleList": many_subs(),
         "subtitle_index": 5,
     }
     srv.local_subtitles = lambda: [{

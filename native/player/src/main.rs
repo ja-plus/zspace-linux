@@ -10,6 +10,7 @@
 //! 第一个参数是 `encodeURIComponent(JSON.stringify({server:{ip,port}}))`。
 
 mod bar;
+mod lang;
 mod overlay;
 mod protocol;
 mod settings;
@@ -778,6 +779,58 @@ fn skip_hint(st: &PlayState, pos_ms: i64, len_ms: i64) -> Option<(String, f64)> 
     None
 }
 
+
+/// 字幕条目的显示名。优先级：
+/// `tags.title`（"简体中文"这种最具体） → 顶层 `label/name/title`
+/// → `tags.language`/`language` 映射成中文（中文 / 英文 / 日语…）
+/// → 文件名 → 「字幕 N」。
+///
+/// 之前只看顶层 `label/name/title/language`，而 NAS 的语言在 `tags.language` 里，
+/// 于是整个列表全是「字幕 1、字幕 2」，看不出哪条是中文。
+fn subtitle_label(sub: &Value, i: usize) -> String {
+    let tags = sub.get("tags");
+    let from_tags = |key: &str| -> Option<String> {
+        tags.and_then(|t| t.get(key))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(title) = from_tags("title") {
+        return title;
+    }
+    for k in ["label", "name", "title"] {
+        if let Some(s) = sub.get(k).and_then(|v| v.as_str()) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    let lang_code = from_tags("language").or_else(|| {
+        sub.get("language")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    if let Some(code) = lang_code {
+        if let Some(zh) = lang::zh_name(&code) {
+            // 外挂字幕带上扩展名会更有用，这里只标语言，保持列表短
+            return zh.to_string();
+        }
+        return code.to_ascii_uppercase();
+    }
+    // 再退一步：用文件名，至少能区分「第01集.chs.srt」和「第01集.eng.srt」
+    for k in ["file_name", "path", "url"] {
+        if let Some(p) = sub.get(k).and_then(|v| v.as_str()) {
+            let base = p.rsplit(['/', '\\']).next().unwrap_or(p);
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
+    }
+    format!("字幕 {}", i + 1)
+}
+
 /// 控制栏绘制所需的快照（每秒刷新，跨线程共享）。
 fn snapshot_of(engine: &vlc::Engine, st: &PlayState) -> Snapshot {
     let title = st
@@ -847,14 +900,16 @@ fn snapshot_of(engine: &vlc::Engine, st: &PlayState) -> Snapshot {
             (label, st.audio_ordinal == Some(i))
         })
         .collect();
-    let mut subtitles: Vec<(String, bool)> = vec![("不显示字幕".to_string(), st.sub_ordinal.is_none() && st.nas_sub_index.is_none())];
+    let mut subtitles: Vec<(String, bool)> = vec![(
+        "不显示字幕".to_string(),
+        st.sub_ordinal.is_none() && matches!(st.nas_sub_index, None | Some(-1)),
+    )];
+    let mut used: Vec<String> = vec!["不显示字幕".into()];
     for (i, sub) in st.subtitle_list.iter().enumerate() {
-        let name = ["label", "name", "title", "language"]
-            .iter()
-            .find_map(|k| sub.get(*k).and_then(|v| v.as_str()))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("字幕 {}", i + 1));
-        subtitles.push((name, st.nas_sub_index == Some(i as i64)));
+        let label = lang::dedupe(subtitle_label(sub, i), &mut used);
+        // 选中态要比**条目自己的 index**（NAS 给的是 5/6/7…），
+        // 以前拿列表位置 i 去比，永远对不上，radio 一直是空的
+        subtitles.push((label, st.nas_sub_index.is_some() && st.nas_sub_index == field(sub, "index")));
     }
     let episodes: Vec<(String, bool)> = st
         .episode_list
@@ -1656,8 +1711,21 @@ fn handle_command(cmd: Command, engine: &mut vlc::Engine, st: &mut PlayState, so
             let seek = engine.time_ms() as f64 / 1000.0;
             request_server_audio(st, sock, i, seek);
         }
-        Command::SelectSubtitle(i) => {
-            let idx = if i < 0 { None } else { Some(i as usize) };
+        Command::SelectSubtitle(row) => {
+            // 弹层第 0 行是「不显示字幕」，其余按 subtitle_list 顺序对应。
+            // 上行要的是 NAS 的 `subtitle_list[].index`（实测 5/6/7…），
+            // 不是列表行号——以前直接把行号发出去，主进程按 index 找条目找不到，
+            // 表现就是「选了字幕没反应」。
+            let nas = if row <= 0 {
+                -1
+            } else {
+                st.subtitle_list
+                    .get((row - 1) as usize)
+                    .and_then(|e| field(e, "index"))
+                    .unwrap_or(row - 1)
+            };
+            log(format!("选择字幕 行={row} → NAS index={nas}"));
+            let idx = if nas < 0 { None } else { Some(nas as usize) };
             request_subtitle_only(st, sock, idx);
         }
         Command::SelectQuality(i) => {

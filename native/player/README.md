@@ -265,6 +265,19 @@ normal / Hover / Disable 三态齐全，鼠标悬停会切到 Hover 图
   这三个按钮暂时只关闭弹层并写日志（在线搜索/本地添加/字幕样式还没做）。
 - 再点同一个按钮收起（官方是同按钮重开，视觉上等于不收起；这里按体验做成收起），
   点画面或控制栏空白处也会关。
+- **列表长了能滚**（2026-11-21）：条目超出 320×360 时右侧出现一条 3px 滚动条，
+  滚轮上下翻（每格 60px），绘制和命中都裁在可视区内。
+  以前是直接把 15 行画到窗口外面——既看不见也点不到。
+  滚轮事件必须无条件吞掉：只有真的滚动了才 `continue` 的话，滚到顶/底时
+  （没有位移）会漏下去当成普通点击，表现是"滚到底顺手选中一行"。
+- **字幕名是语言名**：`12/2` 的语言放在 `tags.language`（ffprobe 风格 `chi`/`eng`/`jpn`），
+  以前只看顶层 `label/name/title/language`，全空就退化成「字幕 1、字幕 2」，
+  一个片子五条字幕全是「字幕一、字幕二」。现在的优先级：
+  `tags.title` → 顶层 `label/name` → `tags.language` 映射（中文/英文/日语…，
+  表在 `src/lang.rs`，认不出就显示大写代码）→ 文件名 → 「字幕 N」；重名自动加序号。
+- **选字幕真的会切**：上行 `11/2` 要的是 NAS 的 `subtitle_list[].index`（实测 5/6/7…），
+  不是列表行号。以前直接把行号发出去，主进程按 index 找不到条目，等于没切。
+  选中态也比对条目自己的 `index`（以前拿列表位置比，radio 永远不亮）。
 - 齿轮打开**设置面板**（官方 `ConfigPopup`）：**720×490 两栏**，左栏 178 宽、
   9 个分组（声道 / HDR·杜比 / 图像 / 解码 / 解封装 / 个性化 / 快捷键 /
   循环播放 / 定时播放），行高 45，选中项是圆角淡蓝底 + 蓝字；右栏是
@@ -356,6 +369,8 @@ cd native/player
 ./selftest/run_settings.sh     # 设置面板接线：16 项
 ./selftest/run_continuity.sh   # 连播/循环：9 项（约 90 秒）
 ./selftest/run_seek.sh         # 进度/跳转手感：8 项（约 15 秒）
+./selftest/run_subtitles.py    # 字幕弹层：滚动/语言名/索引映射 7 项（约 20 秒）
+./selftest/measure_vout_colors.py  # 两种视频输出的颜色对照（0 差值才算没动颜色）
 ```
 
 `run_settings.sh` 是补的：原来的自测全程只用键盘，**从来没点过设置面板**，
@@ -414,7 +429,7 @@ Windows 下配合 D3D11/DComp；兼容模式退回 `direct3d9`（SDR）。
 | 系统 VLC 3.x 能否直接 HDR | **不能**。VLC 3 没有 libplacebo vout，`--vout=placebo,any` 无对应插件 |
 | 现状 | 默认 tone-map 到 SDR，颜色基本正确，但丢失 HDR 亮度/色域；Dolby Vision 同样降级 |
 | 面板能做的 | 设置面板「HDR/杜比」把输出切到 `:vout=gl`（保住 10bit 处理链，xv 会掉 8bit 甚至拒绝 `yuv420p10`）并保留硬解；**输出仍是 SDR**，面板底部明写了这一点 |
-| 做不到的 | 真 HDR10 / DV 直通（需要 VLC 4 + libplacebo + 合适的合成器/显示链路）。DV Profile 5 在 VLC 3 下会偏色，这不是开关能解决的 |
+| 做不到的 | 真 HDR10 / DV 直通。这不是开关问题：VLC 3 的 GL 插件里直接写着 **"VLC needs to be built with support for libplacebo in order to display wide gamut or HDR signals correctly."**。实测两种输出对 SDR 内容颜色完全一致（六色块差值 0），说明 `vout=gl` 只换管线不改色彩，HDR 片源照样偏色 |
 | 需要的组件 | 自建 VLC 4.x（含 libplacebo、ffmpeg 6/7、Vulkan/OpenGL 插件），随包分发运行时 + 插件 |
 | 能否复用官方参数 | 可以：VLC 4 上 `--vout=placebo,any` 可直接用；VLC 3 上该参数无效（不认识） |
 | 输出限制 | X11 桌面通常只能 tone-map 到 SDR；真 HDR 直通依赖合成器/显示器与内核链路 |

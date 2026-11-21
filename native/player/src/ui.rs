@@ -496,6 +496,17 @@ impl AppWindow {
                             }
                         }
                     } else if Some(e.event) == menu_id {
+                        // 滚轮：4 = 上、5 = 下。列表长的时候靠它翻。
+                        // 必须**无条件**吞掉：以前只有真的滚动了才 continue，
+                        // 滚到顶/底时（没有位移）就漏下去当成普通点击，
+                        // 表现是"滚到底会顺手选中一行"。
+                        if e.detail == 4 || e.detail == 5 {
+                            if let Some(bar) = self.bar.as_mut() {
+                                let delta = if e.detail == 4 { -60.0 } else { 60.0 };
+                                bar.on_menu_wheel(&self.conn, delta);
+                            }
+                            continue;
+                        }
                         if let Some(mut bar) = self.bar.take() {
                             // 关闭动作由 on_menu_click 自己决定：
                             // 小弹层选完即关，设置面板要保持打开。
