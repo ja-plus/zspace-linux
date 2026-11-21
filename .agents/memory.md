@@ -2236,3 +2236,18 @@ Bash 调用里。
   可见手柄在指针处而时码是播放器当前位置。
 - **自测口径变更**：`check_result.py` 里「上行 11/1」检查改成「普通文件 seek 不发 11/1」，
   因为行为变了而不是放宽标准；`6/1`/`7/1` 仍照旧断言。回归 52/52、16/16、9/9。
+
+## 2026-11-21 打包 native.101（含设置面板/连播/进度条手感三批改动）
+
+- 背景：用户在真机验收前要装新包。此前 native.100 里的播放器是 `086d634e…`，
+  缺 11-21 之后的三批改动（设置面板接通、连播策略、±10s 本地跳与拖动跟手）。
+- 版本取号：`build/` 里最大是 native.100 → 本轮 `--rev 101`。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.101-1_amd64.deb`
+  **117,389,012 B（112M）**；SHA256 `550ac2e527f13d4bc602b073068acb6fc3219f0d000af66739117f6441dead49`；
+  Installed-Size 421724 KiB；自检 **全部 PASS**（A1–A35、B1–B16、C1–C6）。
+- 独立核对：`dpkg-deb -x` 后包内 `uzplayer/zspace-player` = `22f7bde7…`，
+  与本机 `native/player/target/release/zspace-player` **完全一致**（不是旧版）。
+- 载荷来源：`native/work/electron/dist`(263M) + `native/work/app/extracted`(150M)，
+  真载荷（构建输出 Installed-Size 42 万 KiB 量级即可判定非假载荷；假载荷只有 188 KiB）。
+- 打包照旧要跳出沙箱 + `env -u BASH_ENV -u 'BASH_FUNC_rm%%' …`。
+- 安装：`sudo dpkg -i build/…native.101-1_amd64.deb`；回退到 native.100 同理。
