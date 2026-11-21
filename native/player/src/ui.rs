@@ -36,6 +36,7 @@ struct Atoms {
     net_wm_pid: Atom,
     net_moveresize: Atom,
     net_frame_extents: Atom,
+    net_active_window: Atom,
 }
 
 /// 退出全屏后待校验的还原任务。
@@ -81,6 +82,11 @@ pub struct AppWindow {
     /// 直到鼠标再动或再点一下。不加这个闩锁会 hide→show→hide 反复闪
     /// （暂停时 `!playing` 那条规则会立刻把控制栏又弹出来）。
     bar_auto_hidden: bool,
+    /// 播放器是否是"当前活动窗口"（EWMH `_NET_ACTIVE_WINDOW`）。
+    /// 控制栏/弹层是 override-redirect 窗口，很多 WM 会把它们当菜单常驻最上层，
+    /// 光靠 restack 压不住；不是活动窗口时直接收起来，才不会盖到别的应用头上。
+    active: bool,
+    active_check_at: Option<Instant>,
     /// 上一次收到的指针位置：同一位置的 MotionNotify 不算"用户在操作"
     /// （X 会因为子窗口映射/取消映射补发同点 motion，拿来清闩锁会导致控制栏闪）
     last_pointer: (i16, i16),
@@ -149,6 +155,7 @@ impl AppWindow {
             net_wm_pid: intern(&conn, b"_NET_WM_PID")?,
             net_moveresize: intern(&conn, b"_NET_MOVERESIZE_WINDOW")?,
             net_frame_extents: intern(&conn, b"_NET_FRAME_EXTENTS")?,
+            net_active_window: intern(&conn, b"_NET_ACTIVE_WINDOW")?,
         };
 
         conn.change_property32(
@@ -201,6 +208,8 @@ impl AppWindow {
             last_click: None,
             bar_hide_at: None,
             bar_auto_hidden: false,
+            active: true,
+            active_check_at: None,
             last_pointer: (0, 0),
             seek_step: 10.0,
             volume_step: 5,
@@ -690,7 +699,14 @@ impl AppWindow {
             || !snap.playing
             || snap.skip.is_some()
             || idle < BAR_AUTOHIDE;
-        let want = keep_for_state || (!self.bar_auto_hidden && naturally);
+        // 每 250ms 问一次"谁是活动窗口"。这比 FocusIn/FocusOut 可靠：
+        // 有的 WM 只在指针进入时给焦点，事件序列不完整。
+        if self.active_check_at.map(|at| Instant::now() >= at).unwrap_or(true) {
+            self.active_check_at = Some(Instant::now() + Duration::from_millis(250));
+            self.active = self.i_am_active(&self.conn);
+        }
+        // 不是活动窗口就一律收（交互中的弹层/拖动除外）
+        let want = self.active && (keep_for_state || (!self.bar_auto_hidden && naturally));
         let bar_visible_before = self.bar.as_ref().map(|b| b.visible).unwrap_or(false);
         if let Some(bar) = self.bar.as_mut() {
             if want {
@@ -722,6 +738,39 @@ impl AppWindow {
             }
         }
         true
+    }
+
+    /// 播放器是不是当前活动窗口（含"活动窗口是它的外框"这种情况）。
+    /// 读不到 `_NET_ACTIVE_WINDOW` 时按"是"处理——宁可不收，也别让控制栏彻底消失。
+    fn i_am_active(&self, conn: &RustConnection) -> bool {
+        let root = conn.setup().roots[0].root;
+        let active = conn
+            .get_property(false, root, self.atoms.net_active_window, AtomEnum::WINDOW, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|p| p.value32().and_then(|mut it| it.next()));
+        let Some(active) = active else { return true };
+        if active == x11rb::NONE || active == self.win {
+            return true;
+        }
+        // 活动窗口可能是我们的外框：一路往上比
+        let mut cur = self.win;
+        for _ in 0..8 {
+            let parent = conn
+                .query_tree(cur)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.parent)
+                .unwrap_or(root);
+            if parent == root || parent == x11rb::NONE {
+                break;
+            }
+            if parent == active {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     fn dispatch(&mut self, cmd: Command, tx: &Sender<Event>) {

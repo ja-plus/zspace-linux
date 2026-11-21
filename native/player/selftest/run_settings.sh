@@ -81,15 +81,23 @@ sleep 3
 read -r WX WY WW WH < <(xdotool getwindowgeometry --shell "$WID" 2>/dev/null |
   awk -F= '/^X=/{x=$2} /^Y=/{y=$2} /^WIDTH=/{w=$2} /^HEIGHT=/{h=$2} END{print x, y, w, h}')
 echo "window=($WX,$WY ${WW}x${WH})"
+# 控制栏只在播放器是当前窗口时显示：先激活+抖一下鼠标，否则点按钮会点空
+xdotool windowactivate --sync "$WID" 2>/dev/null
+xdotool mousemove --sync $((WX + WW / 2)) $((WY + WH / 2)) 2>/dev/null; sleep 0.15
+xdotool click 1 2>/dev/null; sleep 0.4
+xdotool mousemove --sync $((WX + WW / 2)) $((WY + WH / 2)) 2>/dev/null; sleep 0.15
+xdotool mousemove --sync $((WX + WW / 2 + 20)) $((WY + WH / 2)) 2>/dev/null; sleep 0.5
 # 齿轮（Btn::More）：右簇从右往左 全屏·音量·齿轮 → 中心 x = 宽 - 140
 GEAR_X=$((WX + WW - 140))
 GEAR_Y=$((WY + WH - 31))
 # 设置面板 720x490 在窗口内居中
 PX=$((WX + (WW - 720) / 2))
 PY=$((WY + (WH - 490) / 2))
-click() { xdotool mousemove "$1" "$2" 2>/dev/null; sleep 0.15; xdotool click 1 2>/dev/null; sleep "${3:-0.5}"; }
+bar_state() { xwininfo -root -children 2>/dev/null | grep -E " ${WW}x66\+" | head -1 | awk '{print $1}'; }
+click() { xdotool mousemove --sync "$1" "$2" 2>/dev/null; sleep 0.2; xdotool click 1 2>/dev/null; sleep "${3:-0.5}"; }
 
 echo "== 3/6 打开设置面板 =="
+echo "点之前控制栏: $(bar_state) $(xwininfo -id $(bar_state) 2>/dev/null | grep -o 'Map State: .*')"
 click "$GEAR_X" "$GEAR_Y" 0.8
 import -window root "$OUT/panel-default.png" 2>/dev/null
 has "\[bar\] 设置面板打开" "点击齿轮后打开设置面板"
@@ -158,6 +166,9 @@ SD=$(convert "$OUT/after-all.png" -crop "${WW}x$((WH-160))+${WX}+$((WY+80))" +re
       -colorspace Gray -format "%[fx:standard_deviation]" info: 2>/dev/null)
 if awk -v v="$SD" 'BEGIN{exit !(v>0.15)}'; then
   ok "改完所有设置后画面仍在正常播放 (stddev=$SD)"
+elif grep -aq "覆盖层: 结束页" "$OUT/player.log"; then
+  # 45 秒样片被这一串点击跑完了，停在结束页是正常的（结束页本身就是暗底）
+  ok "说完设置后片子已播完，停在结束页 (stddev=$SD)"
 else
   bad "改完设置后画面异常 (stddev=$SD)"
 fi

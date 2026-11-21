@@ -59,6 +59,12 @@ sleep 3
 read -r WX WY WW WH < <(xdotool getwindowgeometry --shell "$WID" 2>/dev/null |
   awk -F= '/^X=/{x=$2} /^Y=/{y=$2} /^WIDTH=/{w=$2} /^HEIGHT=/{h=$2} END{print x, y, w, h}')
 echo "window=($WX,$WY ${WW}x${WH})"
+# 先激活播放器并抖一下鼠标：控制栏只在聚焦时显示
+xdotool windowactivate --sync "$WID" 2>/dev/null
+xdotool mousemove --sync $((WX + WW / 2)) $((WY + WH / 2)) 2>/dev/null; sleep 0.15
+xdotool click 1 2>/dev/null; sleep 0.4
+xdotool mousemove --sync $((WX + WW / 2)) $((WY + WH / 2)) 2>/dev/null; sleep 0.15
+xdotool mousemove --sync $((WX + WW / 2 + 20)) $((WY + WH / 2)) 2>/dev/null; sleep 0.5
 # 控制栏按钮：起点 x=8、每个按钮位 56 → 快退中心 8+56+28=92、快进 8+112+48=... 见下
 BAR_Y=$((WY + WH - 31))
 # 进度条画在控制栏顶部（栏内 y=5，命中带 0..15），拖拽要点这里；

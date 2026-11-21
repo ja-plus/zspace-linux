@@ -103,8 +103,10 @@ def main():
 
     # 字幕按钮在右簇：全屏(w-56) 音量(w-112) 齿轮(w-168) 音轨(w-224) 字幕(w-280)
     rect = None
-    for attempt in range(3):
-        _, x, y, w, h = geometry()           # 每次点之前重读：WM 会挪窗口
+    for attempt in range(4):
+        wid, x, y, w, h = geometry()           # 每次点之前重读：WM 会挪窗口
+        # 控制栏只在播放器是活动窗口时显示：先激活再点
+        sh("xdotool", "windowactivate", "--sync", wid)
         print(f"窗口 {x},{y} {w}x{h}（第 {attempt + 1} 次点击）")
         click(x + w - 252, y + h - 31, 0.8)
         for _ in range(10):
