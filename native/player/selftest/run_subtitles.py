@@ -187,6 +187,12 @@ def main():
         ok("上行 11/2 带的是 NAS index（不再是行号）")
     else:
         bad("上行 11/2 没带 NAS index")
+    # 回包要真的把外挂字幕加载起来：以前 11/3 把它当 VLC 轨道序号，
+    # index=18 直接"越界"，等于没切
+    if "已加载外挂字幕 index=18" in log:
+        ok("11/3 回包后真的加载了 index=18 的外挂字幕")
+    else:
+        bad("回包后没有加载外挂字幕（选了等于没反应）")
 
     print(f"\n证据：{OUT}")
     print(f"{PASS} 通过 / {FAIL} 失败")

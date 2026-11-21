@@ -2284,3 +2284,14 @@ Bash 调用里。
 - 自测踩坑：假窗口坐标不能靠公式算（WM 会挪窗口，弹层居中公式也算偏过 92px），
   一律 `xwininfo -root -children` 按尺寸找窗口；`xdotool mousemove` 要加 `--sync`，
   否则 click 可能打在旧位置（表现为"点了 A 行选到 B 行"）。
+
+### 补充（同日）：11/3 回包的索引空间混淆
+
+- `11/2` 的回复只有 `subtitle_index`，旧代码一律走 `apply_subtitle`（VLC 轨道序号），
+  但 NAS 外挂字幕带的是 `subtitle_list[].index`（18）→ `engine.set_subtitle_ordinal(18)`
+  直接"越界"，等于选了没反应。**这是「选了字幕没反应」的第二层原因**（第一层是弹层传行号）。
+- 现在先按 NAS 条目匹配（`idx < 0` 或能在 subtitle_list 里找到同 index），走
+  `load_nas_subtitle`（按 url `add_slave`）；找不到才当内嵌轨道序号。
+- 证据：`run_subtitles.py` 8/8，日志链路完整：
+  `选择字幕 行=14 → NAS index=18` → `发送 11/2 subtitle_index=18` →
+  `已加载外挂字幕 index=18` → `收到 11/3 字幕结果（NAS 外挂）`。

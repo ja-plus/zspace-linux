@@ -1511,11 +1511,23 @@ fn handle_message(v: &Value, engine: &mut vlc::Engine, st: &mut PlayState) -> bo
 
             if !has_uri {
                 // `11/2` 的回复：只有字幕索引，没有新地址。
+                //
+                // 这里有两个索引空间：NAS 的 `subtitle_list[].index`（5/6/7…，
+                // 需要按 url 用 add_slave 加载）和内嵌字幕的 VLC 轨道序号。
+                // 以前一律当轨道序号处理，于是 NAS 字幕的 index=18 一去就"越界"，
+                // 表现是「选了外挂字幕没反应」。现在先按 NAS 条目匹配。
                 if let Some(idx) = field(v, "subtitle_index") {
-                    let ord = if idx >= 0 { Some(idx as usize) } else { None };
-                    apply_subtitle(engine, st, ord);
-                    st.nas_sub_index = Some(idx);
-                    log(format!("收到 11/3 字幕结果: subtitle_index={idx}"));
+                    let is_nas = idx < 0
+                        || st.subtitle_list.iter().any(|e| field(e, "index") == Some(idx));
+                    if is_nas {
+                        load_nas_subtitle(engine, st, idx);
+                    } else {
+                        let ord = if idx >= 0 { Some(idx as usize) } else { None };
+                        apply_subtitle(engine, st, ord);
+                        st.nas_sub_index = Some(idx);
+                    }
+                    log(format!("收到 11/3 字幕结果: subtitle_index={idx}（{}）",
+                        if is_nas { "NAS 外挂" } else { "内嵌轨道" }));
                 } else if matches!((f, s), (Some(6), Some(3))) {
                     log("收到 6/3（无新地址；对应 6/2 列表请求，官方回包本身不带列表）");
                 } else {
