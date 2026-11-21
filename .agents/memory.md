@@ -2343,3 +2343,11 @@ Bash 调用里。
   控制栏）。另外补了 `windowactivate`／`mousemove --sync`：控制栏只在活动窗口显示，
   自测不先激活就会点空（这是 run_settings/run_seek 一度 15 项全挂的原因）。
 - 回归：52/52、16/16、8/8、8/8、9/9、3/3、cargo test 19/19。
+
+## 2026-11-21 打包 native.103（控制栏层级）
+
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.103-1_amd64.deb`
+  **117,393,700 B（112M）**；SHA256 `e4b72decbe7eec2b603e6c63b28399ea67d2cc3048bff3bbc6b4ec1b98e4e1ba`；
+  Installed-Size 421748 KiB；自检 A/B/C 全 PASS。
+- 包内 `uzplayer/zspace-player` = `ecce1e95…`，与本机构建一致。
+- 相对 native.102：控制栏按 `_NET_ACTIVE_WINDOW` 决定显隐（不再压别的应用）。
