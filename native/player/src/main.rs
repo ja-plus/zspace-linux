@@ -12,12 +12,14 @@
 mod bar;
 mod overlay;
 mod protocol;
+mod settings;
 mod style;
 mod ui;
 mod vlc;
 
 use protocol::FrameReader;
 use serde_json::{json, Value};
+use settings::Settings;
 use std::env;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -66,6 +68,20 @@ pub enum Command {
     CycleSleepTimer,
     /// 直接设定睡眠定时（分钟），0 = 关闭
     SetSleepTimer(u32),
+    /// 设置面板：声道（`AUDIO_CHANNELS` 索引），立即生效
+    SetAudioChannel(usize),
+    /// 设置面板：0 兼容 / 1 HDR / 2 杜比，需重开媒体
+    SetHdrMode(usize),
+    /// 设置面板：0 硬解 / 1 软解，需重开媒体
+    SetDecodeMode(usize),
+    /// 设置面板：0 默认解封装 / 1 原生解封装，需重开媒体
+    SetDemuxMode(usize),
+    /// 设置面板：图像调节第 `usize` 项改成 `i32`（-100..=100）
+    SetAdjust(usize, i32),
+    /// 设置面板：图像调节全部回 0
+    ResetAdjust,
+    /// 设置面板·个性化：步进器，`usize` 行号（0 快进 1 音量），`i32` 方向 ±1
+    StepSetting(usize, i32),
     /// 结束页「重播」：回到 0 秒重新播。
     Replay,
     ToggleFullscreen,
@@ -476,6 +492,12 @@ struct PlayState {
     error: Option<String>,
     stop_sent: bool,
     pending: Option<Pending>,
+    /// 设置面板里真正生效的那些项（声道/硬软解/解封装/HDR/图像/步长）
+    settings: Settings,
+    /// 本次会话的 `adjust` 是否已落到 vout 上（vout 建好之前写不进去）
+    adjust_applied: bool,
+    adjust_retry_at: Option<Instant>,
+    adjust_tries: u8,
 }
 
 impl PlayState {
@@ -512,6 +534,10 @@ impl PlayState {
             error: None,
             stop_sent: false,
             pending: None,
+            settings: Settings::default(),
+            adjust_applied: false,
+            adjust_retry_at: None,
+            adjust_tries: 0,
         }
     }
 }
@@ -561,6 +587,8 @@ fn start_item(
             options.push(format!(":http-user-agent={ua}"));
         }
     }
+    // 设置面板里需要「重开媒体才生效」的项（硬解/解封装/HDR 输出）
+    options.extend(st.settings.media_options());
 
     log(format!(
         "开始播放 uri={uri} seek={seek:.1}s options={options:?} title={}",
@@ -637,6 +665,68 @@ fn start_item(
     }
     st.last_progress = Instant::now();
     st.last_heartbeat = Instant::now();
+    // vout 还没建起来，adjust 写不进去；交给 tick 到点重试一次。
+    st.adjust_applied = false;
+    st.adjust_tries = 0;
+    st.adjust_retry_at = Some(Instant::now() + Duration::from_millis(400));
+}
+
+/// 设置里改的媒体级选项（硬解/解封装/HDR 输出）只在 `open` 时生效，
+/// 所以改完要按当前进度把同一个媒体重开一次。
+fn reopen_current(engine: &mut vlc::Engine, st: &mut PlayState, why: &str) {
+    let Some(uri) = st.current_uri.clone() else {
+        log(format!("{why}：还没开始播放，已记录，下次打开媒体时生效"));
+        return;
+    };
+    if st.finished {
+        log(format!("{why}：播放已结束，等下次打开媒体时生效"));
+        return;
+    }
+    let pos_ms = engine.time_ms().max(0);
+    // 状态要在 stop 之前取，open 里第一步就是 stop
+    let was_paused = engine.state() == vlc::STATE_PAUSED;
+    let rate = engine.rate();
+
+    let mut options: Vec<String> = Vec::new();
+    if pos_ms > 500 {
+        options.push(format!(":start-time={:.3}", pos_ms as f64 / 1000.0));
+    }
+    if uri.starts_with("http://") || uri.starts_with("https://") {
+        options.push(":network-caching=1500".into());
+    }
+    if let Some(ua) = st
+        .current
+        .as_ref()
+        .and_then(|i| i.get("user-agent"))
+        .and_then(|v| v.as_str())
+    {
+        if !ua.is_empty() {
+            options.push(format!(":http-user-agent={ua}"));
+        }
+    }
+    options.extend(st.settings.media_options());
+
+    log(format!(
+        "{why}：按 {:.1}s 重开媒体 options={options:?}",
+        pos_ms as f64 / 1000.0
+    ));
+    if let Err(e) = engine.open(&uri, &options) {
+        log(format!("重开媒体失败: {e}"));
+        st.error = Some(e);
+        return;
+    }
+    engine.play();
+    if (rate - 1.0).abs() > 0.01 {
+        engine.set_rate(rate);
+    }
+    if was_paused {
+        engine.set_pause(true);
+    }
+    // 新 vout 起来后要重新把 adjust / 声道压进去
+    st.adjust_applied = false;
+    st.adjust_tries = 0;
+    st.adjust_retry_at = Some(Instant::now() + Duration::from_millis(400));
+    st.settings.apply_audio_channel(engine);
 }
 
 /// 片头片尾提示：`12/3` collectionInfo.skip 的 `start`/`end`（秒）。
@@ -778,6 +868,13 @@ fn snapshot_of(engine: &vlc::Engine, st: &PlayState) -> Snapshot {
         subtitle,
         has_prev,
         has_next,
+        set_audio_ch: st.settings.audio_ch,
+        set_hdr: st.settings.hdr,
+        set_decode: st.settings.decode,
+        set_demux: st.settings.demux,
+        set_adjust: st.settings.adjust,
+        set_seek_step: st.settings.seek_step,
+        set_volume_step: st.settings.volume_step,
     }
 }
 
@@ -1544,6 +1641,79 @@ fn handle_command(cmd: Command, engine: &mut vlc::Engine, st: &mut PlayState, so
         // handled by the UI thread (needs the window), see AppWindow::pump
         Command::ToggleFullscreen => {}
         Command::Quit => {}
+        Command::SetAudioChannel(i) => {
+            st.settings.audio_ch = i.min(settings::AUDIO_CHANNELS.len() - 1);
+            let actual = st.settings.apply_audio_channel(engine);
+            log(format!(
+                "声道 → 面板第 {i} 项（libvlc 实际声道码 {actual}）"
+            ));
+        }
+        Command::SetHdrMode(i) => {
+            let i = i.min(2);
+            if st.settings.hdr != i {
+                st.settings.hdr = i;
+                reopen_current(engine, st, "HDR/杜比模式");
+            }
+        }
+        Command::SetDecodeMode(i) => {
+            let i = i.min(1);
+            if st.settings.decode != i {
+                st.settings.decode = i;
+                reopen_current(engine, st, if i == 1 { "切到软解码" } else { "切到硬解码" });
+            }
+        }
+        Command::SetDemuxMode(i) => {
+            let i = i.min(1);
+            if st.settings.demux != i {
+                st.settings.demux = i;
+                reopen_current(engine, st, "解封装方式");
+            }
+        }
+        Command::SetAdjust(idx, value) => {
+            if idx < st.settings.adjust.len() {
+                let v = value.clamp(-100, 100);
+                // 拖动时每次移动都会来一条，值没变就不重复写 vout / 刷日志
+                if st.settings.adjust[idx] != v {
+                    st.settings.adjust[idx] = v;
+                    st.settings.apply_adjust(engine);
+                    st.adjust_applied = true;
+                    // 读回来才是证据：vout 没建好时 libvlc 是静默丢掉的
+                    let want = 1.0 + st.settings.adjust[0] as f32 / 100.0;
+                    let got = engine.adjust(vlc::ADJUST_BRIGHTNESS);
+                    log(format!(
+                        "图像调节 → {:?}（亮度/对比度/色调/饱和度），亮度读回 {got:.2}/期望 {want:.2}{}",
+                        st.settings.adjust,
+                        if (got - want).abs() < 0.02 { "，已写到 vout" } else { "，vout 还没就绪" }
+                    ));
+                }
+            }
+        }
+        Command::ResetAdjust => {
+            st.settings.reset_adjust();
+            st.settings.apply_adjust(engine);
+            st.adjust_applied = true;
+            log("图像调节已重置");
+        }
+        Command::StepSetting(row, dir) => {
+            if row == 0 {
+                const STEPS: [f64; 7] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0];
+                let cur = st.settings.seek_step;
+                let i = STEPS
+                    .iter()
+                    .position(|s| (s - cur).abs() < 0.01)
+                    .unwrap_or(3) as i32;
+                let next = (i + dir).clamp(0, STEPS.len() as i32 - 1) as usize;
+                st.settings.seek_step = STEPS[next];
+                log(format!("快进快退步长 → {:.0}s", st.settings.seek_step));
+            } else {
+                const STEPS: [i32; 5] = [1, 5, 10, 15, 25];
+                let cur = st.settings.volume_step;
+                let i = STEPS.iter().position(|s| *s == cur).unwrap_or(1) as i32;
+                let next = (i + dir).clamp(0, STEPS.len() as i32 - 1) as usize;
+                st.settings.volume_step = STEPS[next];
+                log(format!("音量步长 → {}%", st.settings.volume_step));
+            }
+        }
     }
 }
 
@@ -1579,6 +1749,28 @@ fn tick(engine: &mut vlc::Engine, st: &mut PlayState, sock: &mut Socket) {
 
     if state == vlc::STATE_PLAYING && time_ms > 0 {
         st.loading = false;
+    }
+    // adjust 滤镜要等 vout 建起来才写得进去：open 后每 250ms 试一次，
+    // 用「读回来是不是自己写的值」确认真的落上了，最多 4s（纯音频没有 vout）。
+    if !st.adjust_applied {
+        let due = st.adjust_retry_at.map(|at| Instant::now() >= at).unwrap_or(false);
+        if due {
+            st.settings.apply_adjust(engine);
+            let want = 1.0 + st.settings.adjust[0] as f32 / 100.0;
+            let got = engine.adjust(vlc::ADJUST_BRIGHTNESS);
+            if (got - want).abs() < 0.02 {
+                st.adjust_applied = true;
+                if st.settings.adjust.iter().any(|v| *v != 0) {
+                    log(format!("图像调节已落到 vout：{:?}", st.settings.adjust));
+                }
+            } else if st.adjust_tries < 16 {
+                st.adjust_tries += 1;
+                st.adjust_retry_at = Some(Instant::now() + Duration::from_millis(250));
+            } else {
+                st.adjust_applied = true;
+                log(format!("图像调节写不进 vout（读回 {got:.2}，期望 {want:.2}），本片不再重试"));
+            }
+        }
     }
     if state == vlc::STATE_PLAYING && !st.tracks_applied {
         apply_tracks(engine, st);

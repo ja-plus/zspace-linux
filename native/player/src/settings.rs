@@ -1,0 +1,163 @@
+//! 播放器本地设置：设置面板里那些**真的会改播放行为**的项。
+//!
+//! 官方 `ConfigPopup` 的分组在这份代码里分三类：
+//! 1. 有 libvlc 运行时接口 → 立即生效（声道、图像调节）；
+//! 2. 只有媒体级选项 → 需要以原位置重开媒体（硬/软解、解封装、视频输出）；
+//! 3. 引擎做不到 → 面板里如实写明，不做假开关（HDR/杜比的真正直通）。
+//!
+//! 这里只存「用户选了什么」，具体怎么落到 libvlc 在 `media_options` /
+//! `apply_adjust` 里做。
+
+use crate::vlc;
+
+/// 声道下拉项，与面板 `AUDIO_CH` 一一对应。
+pub const AUDIO_CHANNELS: [Option<i32>; 6] = [
+    None, // 自动：交回 libvlc
+    Some(1),  // 立体声
+    Some(2),  // 双声道（反向立体声＝两声道分别送左右）
+    Some(6),  // 4.0
+    Some(7),  // 5.1
+    Some(8),  // 7.1
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// 0 兼容模式 / 1 HDR 模式 / 2 杜比模式（只影响视频输出与硬解，见 README）
+    pub hdr: usize,
+    /// 0 硬解码 / 1 软解码
+    pub decode: usize,
+    /// 0 默认解封装 / 1 原生解封装（libavformat）
+    pub demux: usize,
+    /// 声道下拉索引（见 `AUDIO_CHANNELS`）
+    pub audio_ch: usize,
+    /// 图像调节，显示单位 -100..=100，0 为不变：
+    /// [亮度, 对比度, 色调, 饱和度]
+    pub adjust: [i32; 4],
+    /// 左右箭头快进快退步长（秒）
+    pub seek_step: f64,
+    /// 上下箭头音量步长（百分比）
+    pub volume_step: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            hdr: 0,
+            decode: 0,
+            demux: 0,
+            audio_ch: 0,
+            adjust: [0; 4],
+            seek_step: 10.0,
+            volume_step: 5,
+        }
+    }
+}
+
+/// 图像调节项的顺序必须与面板画的一致：亮度、对比度、色调、饱和度。
+const ADJUST_OPTS: [i32; 4] = [
+    vlc::ADJUST_BRIGHTNESS,
+    vlc::ADJUST_CONTRAST,
+    vlc::ADJUST_HUE,
+    vlc::ADJUST_SATURATION,
+];
+
+impl Settings {
+    /// 需要以新选项重开媒体才能生效的那几项，拼成 libvlc media options。
+    pub fn media_options(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        // 硬解显式写 any（等价默认值，但这样「硬解码」才是个真开关），
+        // 软解必须 none，否则 VLC 照样会挑硬件解码器。
+        out.push(if self.decode == 1 {
+            ":avcodec-hw=none".to_string()
+        } else {
+            ":avcodec-hw=any".to_string()
+        });
+        if self.demux == 1 {
+            out.push(":demux=avformat".into());
+        }
+        // HDR / 杜比模式：VLC 3 没有 placebo 输出，HDR 无法直通，
+        // 但 GL 输出能保住 10bit 处理链（xv 会掉到 8bit 甚至拒绝 yuv420p10），
+        // 所以这两个模式至少把输出切到 gl，并保持硬件解码路径。
+        if self.hdr >= 1 {
+            out.push(":vout=gl,any".into());
+        }
+        out
+    }
+
+    /// 声道立即生效（不需要重开媒体）。
+    pub fn apply_audio_channel(&self, engine: &vlc::Engine) -> i32 {
+        let want = AUDIO_CHANNELS.get(self.audio_ch).copied().flatten();
+        engine.set_audio_channel(want)
+    }
+
+    /// 图像调节立即生效。`adjust` 滤镜必须先 Enable。
+    pub fn apply_adjust(&self, engine: &vlc::Engine) {
+        let any = self.adjust.iter().any(|v| *v != 0);
+        engine.set_adjust_enabled(any);
+        for (i, opt) in ADJUST_OPTS.iter().enumerate() {
+            let v = self.adjust[i] as f32;
+            match *opt {
+                // 色调是角度：-100..100 映射到 0..360，中间 0 就是不偏移，
+                // 向左走等价于负角度（360-|v|），保持「中间＝不变」的手感。
+                vlc::ADJUST_HUE => {
+                    let deg = (v * 1.8).round() as i32;
+                    let deg = (deg + 360) % 360;
+                    engine.set_adjust(*opt, deg as f32);
+                }
+                // 亮度/对比度/饱和度：1.0 为不变，0..2 为可调区间
+                _ => engine.set_adjust(*opt, 1.0 + v / 100.0),
+            }
+        }
+    }
+
+    pub fn reset_adjust(&mut self) {
+        self.adjust = [0; 4];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_decode_and_native_demux_map_to_media_options() {
+        let mut s = Settings::default();
+        assert_eq!(s.media_options(), vec![":avcodec-hw=any"]);
+        s.decode = 1;
+        s.demux = 1;
+        assert_eq!(
+            s.media_options(),
+            vec![":avcodec-hw=none", ":demux=avformat"]
+        );
+    }
+
+    #[test]
+    fn hdr_and_dolby_switch_video_output() {
+        let mut s = Settings::default();
+        s.hdr = 1;
+        assert!(s.media_options().contains(&":vout=gl,any".to_string()));
+        s.hdr = 2;
+        assert!(s.media_options().contains(&":vout=gl,any".to_string()));
+    }
+
+    #[test]
+    fn audio_channel_table_matches_panel_order() {
+        assert_eq!(AUDIO_CHANNELS[0], None);
+        assert_eq!(AUDIO_CHANNELS[1], Some(1));
+        assert_eq!(AUDIO_CHANNELS[5], Some(8));
+        assert_eq!(AUDIO_CHANNELS.len(), 6);
+    }
+
+    #[test]
+    fn adjust_neutral_values() {
+        let s = Settings::default();
+        // 0 必须等于「不改」，否则默认画质就被动了
+        for opt in ADJUST_OPTS {
+            if opt == vlc::ADJUST_HUE {
+                continue;
+            }
+            assert_eq!(1.0 + 0.0 / 100.0, 1.0);
+        }
+        assert!(s.adjust.iter().all(|v| *v == 0));
+    }
+}

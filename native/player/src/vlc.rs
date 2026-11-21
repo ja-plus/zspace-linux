@@ -10,8 +10,16 @@ use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 
 pub const STATE_PLAYING: i32 = 3;
+pub const STATE_PAUSED: i32 = 4;
 pub const STATE_ENDED: i32 = 6;
 pub const STATE_ERROR: i32 = 7;
+
+/// `libvlc_video_adjust_option_t`（libvlc 3.x）
+pub const ADJUST_ENABLE: c_int = 0;
+pub const ADJUST_CONTRAST: c_int = 1;
+pub const ADJUST_BRIGHTNESS: c_int = 2;
+pub const ADJUST_HUE: c_int = 3;
+pub const ADJUST_SATURATION: c_int = 4;
 
 const SLAVE_TYPE_SUBTITLE: c_int = 0;
 
@@ -100,6 +108,11 @@ struct Functions {
     media_player_add_slave: unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int) -> c_int,
     media_player_set_rate: unsafe extern "C" fn(*mut c_void, c_float) -> c_int,
     media_player_get_rate: unsafe extern "C" fn(*mut c_void) -> c_float,
+    audio_set_channel: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    audio_get_channel: unsafe extern "C" fn(*mut c_void) -> c_int,
+    video_set_adjust_float: unsafe extern "C" fn(*mut c_void, c_int, c_float) -> c_int,
+    video_get_adjust_float: unsafe extern "C" fn(*mut c_void, c_int) -> c_float,
+    video_set_adjust_int: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int,
 }
 
 #[repr(C)]
@@ -181,6 +194,11 @@ impl Vlc {
                 media_player_add_slave: sym(&lib, b"libvlc_media_player_add_slave\0")?,
                 media_player_set_rate: sym(&lib, b"libvlc_media_player_set_rate\0")?,
                 media_player_get_rate: sym(&lib, b"libvlc_media_player_get_rate\0")?,
+                audio_set_channel: sym(&lib, b"libvlc_audio_set_channel\0")?,
+                audio_get_channel: sym(&lib, b"libvlc_audio_get_channel\0")?,
+                video_set_adjust_float: sym(&lib, b"libvlc_video_set_adjust_float\0")?,
+                video_get_adjust_float: sym(&lib, b"libvlc_video_get_adjust_float\0")?,
+                video_set_adjust_int: sym(&lib, b"libvlc_video_set_adjust_int\0")?,
             }
         };
 
@@ -382,6 +400,31 @@ impl Engine {
         let curi = CString::new(uri).map_err(|_| "字幕地址包含 NUL".to_string())?;
         let rc = unsafe { (self.vlc.f.media_player_add_slave)(self.mp, SLAVE_TYPE_SUBTITLE, curi.as_ptr(), 1) };
         if rc == 0 { Ok(()) } else { Err(format!("加载外挂字幕失败 rc={rc}")) }
+    }
+
+    /// `libvlc_audio_output_channel_t`：1 立体声 / 2 反向立体声 / 3 左 / 4 右 /
+    /// 5 杜比环绕 / 6 4.0 / 7 5.1 / 8 7.1；`None` 交回 libvlc 自己决定。
+    pub fn set_audio_channel(&self, channel: Option<i32>) -> i32 {
+        let chan = channel.unwrap_or(0);
+        unsafe { (self.vlc.f.audio_set_channel)(self.mp, chan) };
+        unsafe { (self.vlc.f.audio_get_channel)(self.mp) }
+    }
+
+    /// 打开图像调节（`adjust` 滤镜）。必须先 Enable，否则其它项写不进去。
+    pub fn set_adjust(&self, option: c_int, value: f32) {
+        unsafe {
+            (self.vlc.f.video_set_adjust_float)(self.mp, option, value);
+        }
+    }
+
+    pub fn set_adjust_enabled(&self, on: bool) {
+        unsafe {
+            (self.vlc.f.video_set_adjust_int)(self.mp, ADJUST_ENABLE, on as c_int);
+        }
+    }
+
+    pub fn adjust(&self, option: c_int) -> f32 {
+        unsafe { (self.vlc.f.video_get_adjust_float)(self.mp, option) }
     }
 }
 

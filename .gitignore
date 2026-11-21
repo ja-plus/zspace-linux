@@ -13,6 +13,7 @@ native/libzrpc/target/
 native/player/target/
 native/player/selftest/media/
 native/player/selftest/out/
+native/player/selftest/out-settings/
 
 # 临时与中间产物
 *.part

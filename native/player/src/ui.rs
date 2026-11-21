@@ -75,6 +75,10 @@ pub struct AppWindow {
     screen_w: u16,
     screen_h: u16,
     last_click: Option<Instant>,
+    /// 左右箭头快进快退步长（秒）与上下箭头音量步长（%），
+    /// 由设置面板·个性化改，pump 时从快照同步过来
+    seek_step: f64,
+    volume_step: i32,
 }
 
 // X11 keysyms used below.
@@ -183,6 +187,8 @@ impl AppWindow {
             screen_w,
             screen_h,
             last_click: None,
+            seek_step: 10.0,
+            volume_step: 5,
             bar: None,
             overlay: None,
             geom: (x, y, width, height),
@@ -376,10 +382,10 @@ impl AppWindow {
             XK_SPACE => {
                 if first_press { Some(Command::TogglePause) } else { None }
             }
-            XK_LEFT => Some(Command::SeekBy(-5.0)),
-            XK_RIGHT => Some(Command::SeekBy(5.0)),
-            XK_UP => Some(Command::VolumeBy(5)),
-            XK_DOWN => Some(Command::VolumeBy(-5)),
+            XK_LEFT => Some(Command::SeekBy(-self.seek_step)),
+            XK_RIGHT => Some(Command::SeekBy(self.seek_step)),
+            XK_UP => Some(Command::VolumeBy(self.volume_step)),
+            XK_DOWN => Some(Command::VolumeBy(-self.volume_step)),
             XK_ESCAPE => {
                 if self.fullscreen {
                     self.set_fullscreen(false);
@@ -446,6 +452,9 @@ impl AppWindow {
         // 全屏状态在 UI 层，播放状态在 main 里，合并成一份给控制栏用
         let mut snapshot = snap_in.clone();
         snapshot.fullscreen = self.fullscreen;
+        // 步长跟着设置走：设置面板改完，下一帧箭头键就是新步长
+        self.seek_step = snapshot.set_seek_step;
+        self.volume_step = snapshot.set_volume_step;
         let snap = &snapshot;
         let bar_id = self.bar.as_ref().map(|b| b.id());
         let menu_id = self.bar.as_ref().map(|b| b.menu_id());
@@ -472,7 +481,9 @@ impl AppWindow {
                         }
                     } else if Some(e.event) == menu_id {
                         if let Some(bar) = self.bar.as_mut() {
-                            bar.on_menu_motion(&self.conn, e.event_x, e.event_y);
+                            if let Some(cmd) = bar.on_menu_motion(&self.conn, e.event_x, e.event_y) {
+                                self.dispatch(cmd, tx);
+                            }
                         }
                     }
                 }
@@ -534,6 +545,13 @@ impl AppWindow {
                     if Some(e.event) == bar_id {
                         if let Some(bar) = self.bar.as_mut() {
                             if let Some(cmd) = bar.on_release(e.event_x, e.event_y, snap) {
+                                self.dispatch(cmd, tx);
+                            }
+                        }
+                    } else if Some(e.event) == menu_id {
+                        // 图像调节滑杆松手：定稿最后那一格值
+                        if let Some(bar) = self.bar.as_mut() {
+                            if let Some(cmd) = bar.on_menu_release(e.event_x) {
                                 self.dispatch(cmd, tx);
                             }
                         }

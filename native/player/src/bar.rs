@@ -63,6 +63,10 @@ const HDR_OPTS: &[(&str, &str)] = &[
     ("HDR模式", "优化硬件HDR和杜比视界视频的亮度和色彩效果，但低性能电脑会出现黑屏、卡顿"),
     ("杜比模式", "如果想体验杜比视界视频以及HDR高亮度视频，请选用这种模式播放"),
 ];
+/// HDR/杜比页底部的实话。三个模式在这台引擎上能做的只有「换输出 + 保硬件解码」，
+/// 真正的 HDR 直通要 VLC 4 + libplacebo，属于换引擎的事。
+const HDR_NOTE: &str = "本机引擎为 VLC 3：两种增强模式切到 GL 输出并保留硬件解码，\
+画面仍转换为 SDR 显示（无 HDR 直通）";
 const DECODE_OPTS: &[(&str, &str)] = &[
     ("硬解码", "利用电脑自身的硬件来进行解码。优点是效率高、功耗低，适合大部分视频文件"),
     ("软解码", "通过软件进行解码。优点是支持的视频格式多，对画质和音效的支持更好，但CPU占用较高"),
@@ -120,6 +124,15 @@ pub struct Snapshot {
     pub audios: Vec<(String, bool)>,
     pub subtitles: Vec<(String, bool)>,
     pub episodes: Vec<(String, bool)>,
+    /// 设置面板当前状态（面板要按这些值画选中项与滑杆位置）
+    pub set_audio_ch: usize,
+    pub set_hdr: usize,
+    pub set_decode: usize,
+    pub set_demux: usize,
+    /// 图像调节，显示单位 -100..=100：[亮度, 对比度, 色调, 饱和度]
+    pub set_adjust: [i32; 4],
+    pub set_seek_step: f64,
+    pub set_volume_step: i32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,6 +160,12 @@ enum Btn {
     MenuGroup,
     /// 设置面板右栏行
     MenuRow,
+    /// 设置面板·图像调节滑杆轨道
+    MenuSlider,
+    /// 设置面板·图像调节「重置」
+    MenuReset,
+    /// 设置面板·个性化步进器（+ / −）
+    MenuStep,
     /// 字幕弹层头部的三个按钮
     SubSearch,
     SubAdd,
@@ -220,8 +239,10 @@ pub struct ControlBar {
     menu_hover: Option<usize>,
     /// 设置面板当前分组（0..8）
     page: usize,
-    /// 各分组里选中的行（声道页用 sel[0]，HDR 页用 sel[1]）
-    sel: [usize; 9],
+    /// 图像调节滑杆轨道：`(项号, x0, x1)`，重绘时刷新，拖拽时按它换算取值
+    slider_tracks: Vec<(usize, f64, f64)>,
+    /// 正在拖动的那根滑杆（项号）
+    menu_drag: Option<usize>,
     /// 播放窗口高度（设置面板要在这个窗口里居中）
     pub window_height: u16,
 }
@@ -256,10 +277,13 @@ impl ControlBar {
         .map_err(|e| format!("创建控制栏失败: {e}"))?;
 
         let menu_win = conn.generate_id().map_err(|e| e.to_string())?;
+        // BUTTON_MOTION 是「按住键移动」，图像调节滑杆要靠它做拖动；
+        // 只用 POINTER_MOTION 的话按住鼠标时收不到 MotionNotify。
+        let mmask = mask | EventMask::BUTTON_MOTION;
         let maux = CreateWindowAux::new()
             .override_redirect(1)
             .background_pixel(0x030405)
-            .event_mask(mask);
+            .event_mask(mmask);
         conn.create_window(
             depth,
             menu_win,
@@ -299,7 +323,8 @@ impl ControlBar {
             hover: None,
             menu_hover: None,
             page: 0,
-            sel: [0; 9],
+            slider_tracks: Vec::new(),
+            menu_drag: None,
             window_height: 0,
         })
     }
@@ -331,10 +356,23 @@ impl ControlBar {
         self.menu.as_ref().map(|m| m.kind)
     }
 
-    /// 弹层窗口里的鼠标移动：更新 hover 行并重绘。
-    pub fn on_menu_motion(&mut self, conn: &RustConnection, x: i16, y: i16) {
+    /// 弹层窗口里的鼠标移动：更新 hover 行并重绘；拖动图像调节滑杆时返回新值。
+    pub fn on_menu_motion(&mut self, conn: &RustConnection, x: i16, y: i16) -> Option<Command> {
         if self.menu.is_none() {
-            return;
+            return None;
+        }
+        if let Some(i) = self.menu_drag {
+            if let Some((_, x0, x1)) = self.slider_tracks.iter().find(|t| t.0 == i).copied() {
+                // 拖动中：值先写进 last 快照，重绘时滑杆跟着手指走
+                if let Some(v) = value_at(x, x0, x1) {
+                    if let Some(last) = self.last.as_mut() {
+                        last.set_adjust[i] = v;
+                    }
+                    self.draw_menu(conn);
+                    return Some(Command::SetAdjust(i, v));
+                }
+            }
+            return None;
         }
         let mut hovered = None;
         for h in &self.menu_hits {
@@ -352,6 +390,14 @@ impl ControlBar {
             self.menu_hover = hovered;
             self.draw_menu(conn);
         }
+        None
+    }
+
+    /// 弹层窗口松开鼠标：结束滑杆拖动。返回松手那一刻的值。
+    pub fn on_menu_release(&mut self, x: i16) -> Option<Command> {
+        let i = self.menu_drag.take()?;
+        let (_, x0, x1) = self.slider_tracks.iter().find(|t| t.0 == i).copied()?;
+        value_at(x, x0, x1).map(|v| Command::SetAdjust(i, v))
     }
 
     pub fn close_menu(&mut self, conn: &RustConnection) {
@@ -429,6 +475,17 @@ impl ControlBar {
             self.draw_buttons(&ctx, snap, w, h);
         }
         self.blit(conn, &mut surface, self.win, self.width, self.height);
+
+        // 面板是独立窗口、只在点击/hover 时重画，所以状态得在快照变化时补一次：
+        // 否则点完「杜比模式」面板还显示「兼容模式」，看着就像点了没反应。
+        let menu_needs_redraw = self
+            .menu
+            .as_ref()
+            .map(|m| m.kind == MenuKind::More)
+            .unwrap_or(false);
+        if menu_needs_redraw {
+            self.draw_menu(conn);
+        }
     }
 
     fn blit(&self, conn: &RustConnection, surface: &mut ImageSurface, win: Window, w: u16, h: u16) {
@@ -687,6 +744,9 @@ impl ControlBar {
         );
         self.menu_hover = None;
         self.page = 0;
+        if kind == MenuKind::More {
+            eprintln!("[bar] 设置面板打开（{}x{}）", PANEL_W, PANEL_H);
+        }
         self.menu = Some(MenuState { kind, items, w: mw, h: mh });
         let _ = conn.map_window(self.menu_win);
         let _ = conn.configure_window(
@@ -894,26 +954,33 @@ impl ControlBar {
         let _ = ctx.fill();
 
         match self.page {
-            0 => self.page_radios(ctx, &AUDIO_CH, 155.0, pw),
-            1 => self.page_desc_radios(ctx, HDR_OPTS, self.sel[1], pw),
-            2 => self.page_sliders(ctx, pw, mh),
-            3 => self.page_desc_radios(ctx, DECODE_OPTS, 0, pw),
-            4 => self.page_desc_radios(ctx, DEMUX_OPTS, 0, pw),
-            5 => self.page_steppers(ctx),
+            0 => self.page_radios(ctx, &AUDIO_CH, 155.0, pw, snap.set_audio_ch),
+            1 => self.page_hdr(ctx, snap.set_hdr, pw),
+            2 => self.page_sliders(ctx, snap, pw, mh),
+            3 => self.page_desc_radios(ctx, DECODE_OPTS, snap.set_decode, pw, None),
+            4 => self.page_desc_radios(ctx, DEMUX_OPTS, snap.set_demux, pw, None),
+            5 => self.page_steppers(ctx, snap),
             6 => self.page_shortcuts(ctx, pw),
             7 => {
                 let idx = if snap.looping { 1 } else { 0 };
-                self.page_desc_radios(ctx, LOOP_OPTS, idx, pw)
+                self.page_desc_radios(ctx, LOOP_OPTS, idx, pw, None)
             }
             _ => self.page_timer(ctx, snap, pw),
         }
     }
 
+    /// `HDR/杜比` 页：三个模式之上再压一行实话。
+    /// VLC 3 没有 placebo 输出，HDR / Dolby Vision 都不能直通，
+    /// 与其放三个点了没反应的假开关，不如把「切到哪里、为什么还是 SDR」写清楚。
+    fn page_hdr(&mut self, ctx: &Context, sel: usize, pw: f64) {
+        self.page_desc_radios(ctx, HDR_OPTS, sel, pw, Some(HDR_NOTE));
+    }
+
     /// 单选列表（无副文案）：首行中心 y0，行距 52。
-    fn page_radios(&mut self, ctx: &Context, items: &[&str], y0: f64, pw: f64) {
+    fn page_radios(&mut self, ctx: &Context, items: &[&str], y0: f64, pw: f64, sel: usize) {
         for (i, name) in items.iter().enumerate() {
             let cy = y0 + i as f64 * 52.0;
-            let selected = i == self.sel[0];
+            let selected = i == sel;
             radio(ctx, SIDE_W + 39.0, cy, selected);
             self.text_a(
                 ctx,
@@ -932,7 +999,14 @@ impl ControlBar {
     }
 
     /// 单选 + 说明文字（HDR / 解码 / 解封装 / 循环播放）。
-    fn page_desc_radios(&mut self, ctx: &Context, items: &[(&str, &str)], sel: usize, pw: f64) {
+    fn page_desc_radios(
+        &mut self,
+        ctx: &Context,
+        items: &[(&str, &str)],
+        sel: usize,
+        pw: f64,
+        note: Option<&str>,
+    ) {
         let mut y = 132.0;
         for (i, (label, desc)) in items.iter().enumerate() {
             let selected = i == sel;
@@ -964,25 +1038,58 @@ impl ControlBar {
             });
             y += h + 12.0;
         }
+        if let Some(note) = note {
+            let lines = wrap(ctx, note, pw - SIDE_W - CONTENT_PAD * 2.0, FONT_SUB);
+            let mut ny = y + 6.0;
+            for line in lines.iter().take(2) {
+                self.text_a(ctx, line, SIDE_W + 26.0, ny, FONT_SUB, style::LABEL_HI);
+                ny += 19.0;
+            }
+        }
     }
 
-    fn page_sliders(&mut self, ctx: &Context, pw: f64, mh: i32) {
+    /// 图像调节：四根滑杆 + 重置。滑杆值 -100..=100，中点 0 = 不变。
+    fn page_sliders(&mut self, ctx: &Context, snap: &Snapshot, pw: f64, mh: i32) {
+        self.slider_tracks.clear();
         let names = ["亮度", "对比度", "色调", "饱和度"];
         let mut y = 160.0;
-        for name in names.iter() {
+        for (i, name) in names.iter().enumerate() {
+            let v = snap.set_adjust[i].clamp(-100, 100);
             self.text_a(ctx, name, SIDE_W + 26.0, y + FONT_CN / 2.8, FONT_CN, (0.9, 0.9, 0.9, 1.0));
             let (x0, x1) = (SIDE_W + 120.0, pw - 60.0);
             ctx.new_path();
             style::rounded_rect(ctx, x0, y - 2.0, x1 - x0, 4.0, 2.0);
             ctx.set_source_rgba(1.0, 1.0, 1.0, 0.15);
             let _ = ctx.fill();
-            // 值为 0 时滑块在正中（官方默认 0）
-            let cx = x0 + (x1 - x0) / 2.0;
+            // -100..100 线性映射到整条轨道，0 落在正中（官方默认值）
+            let cx = x0 + (x1 - x0) * (v as f64 + 100.0) / 200.0;
+            // 已经填过的部分用主色，和官方 sub-page 一致
+            if v != 0 {
+                let (fx0, fx1) = if v > 0 { (x0 + (x1 - x0) / 2.0, cx) } else { (cx, x0 + (x1 - x0) / 2.0) };
+                ctx.new_path();
+                style::rounded_rect(ctx, fx0, y - 2.0, (fx1 - fx0).max(1.0), 4.0, 2.0);
+                ctx.set_source_rgba(ACCENT.0, ACCENT.1, ACCENT.2, 0.85);
+                let _ = ctx.fill();
+            }
             ctx.new_path();
             let _ = ctx.arc(cx, y, 7.0, 0.0, std::f64::consts::TAU);
             ctx.set_source_rgb(1.0, 1.0, 1.0);
             let _ = ctx.fill();
-            self.text_a(ctx, "0", x1 + 14.0, y + FONT_CN / 2.8, FONT_CN, (0.85, 0.85, 0.85, 1.0));
+            self.text_a(
+                ctx,
+                &format!("{v}"),
+                x1 + 14.0,
+                y + FONT_CN / 2.8,
+                FONT_CN,
+                (0.85, 0.85, 0.85, 1.0),
+            );
+            self.slider_tracks.push((i, x0, x1));
+            // 命中区比 4px 轨道宽，鼠标好点
+            self.menu_hits.push(Hit {
+                rect: ((x0 - 10.0) as i16, (y - 16.0) as i16, (x1 - x0 + 20.0) as i16, 32),
+                btn: Btn::MenuSlider,
+                index: 5000 + i,
+            });
             y += 46.0;
         }
         let (bw, bh) = (76.0, 30.0);
@@ -993,16 +1100,22 @@ impl ControlBar {
         ctx.set_source_rgba(1.0, 1.0, 1.0, 0.10);
         let _ = ctx.fill();
         self.text_a(ctx, "重置", bx + 26.0, by + bh / 2.0 + FONT_CN / 2.8, FONT_CN, (0.95, 0.95, 0.95, 1.0));
+        self.menu_hits.push(Hit {
+            rect: (bx as i16, by as i16, bw as i16, bh as i16),
+            btn: Btn::MenuReset,
+            index: 5100,
+        });
     }
 
-    fn page_steppers(&mut self, ctx: &Context) {
+    /// 个性化：步长设置。左右箭头快进快退、上下箭头音量都能真改。
+    fn page_steppers(&mut self, ctx: &Context, snap: &Snapshot) {
         let rows = [
-            ("左右箭头快进快退", "10s"),
-            ("上下箭头音量调整", "5%"),
-            ("ctrl+加减号缩放窗体", "10%"),
+            ("左右箭头快进快退", format!("{:.0}s", snap.set_seek_step)),
+            ("上下箭头音量调整", format!("{}%", snap.set_volume_step)),
+            ("ctrl+加减号缩放窗体", "10%".to_string()),
         ];
         let mut y = 150.0;
-        for (name, val) in rows.iter() {
+        for (i, (name, val)) in rows.iter().enumerate() {
             self.text_a(ctx, name, SIDE_W + 26.0, y + FONT_CN / 2.8, FONT_CN, (0.9, 0.9, 0.9, 1.0));
             let bx = 470.0;
             let (bw, bh) = (92.0, 30.0);
@@ -1011,13 +1124,30 @@ impl ControlBar {
             ctx.set_source_rgba(1.0, 1.0, 1.0, 0.10);
             let _ = ctx.fill();
             self.text_a(ctx, val, bx + 40.0, y + FONT_CN / 2.8, FONT_CN, (0.95, 0.95, 0.95, 1.0));
+            // 第三行（缩放）暂不接：窗口缩放步长没有统一入口，见 README
+            let enabled = i < 2;
             for (k, sign) in ["−", "+"].iter().enumerate() {
                 let mx = bx + bw + 12.0 + k as f64 * 34.0;
                 ctx.new_path();
                 style::rounded_rect(ctx, mx, y - bh / 2.0, 30.0, bh, 6.0);
-                ctx.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+                ctx.set_source_rgba(1.0, 1.0, 1.0, if enabled { 0.10 } else { 0.04 });
                 let _ = ctx.fill();
-                self.text_a(ctx, sign, mx + 12.0, y + FONT_CN / 2.8, FONT_CN, (0.95, 0.95, 0.95, 1.0));
+                self.text_a(
+                    ctx,
+                    sign,
+                    mx + 12.0,
+                    y + FONT_CN / 2.8,
+                    FONT_CN,
+                    if enabled { (0.95, 0.95, 0.95, 1.0) } else { (0.45, 0.45, 0.45, 1.0) },
+                );
+                if enabled {
+                    self.menu_hits.push(Hit {
+                        rect: (mx as i16, (y - bh / 2.0) as i16, 30, bh as i16),
+                        btn: Btn::MenuStep,
+                        // 5200+ : 加；5300+ : 减
+                        index: if k == 1 { 5200 + i } else { 5300 + i },
+                    });
+                }
             }
             y += 54.0;
         }
@@ -1101,7 +1231,36 @@ impl ControlBar {
                 Btn::MenuClose => self.close_menu(conn),
                 Btn::MenuGroup => {
                     self.page = idx;
+                    eprintln!(
+                        "[bar] 设置面板分组 → {}（{idx}）",
+                        GROUPS.get(idx).copied().unwrap_or("?")
+                    );
                     self.draw_menu(conn);
+                }
+                Btn::MenuSlider => {
+                    // 按下轨道＝跳到该位置，随后拖动由 on_menu_motion 接手
+                    let track = idx.checked_sub(5000).and_then(|i| {
+                        self.slider_tracks.iter().find(|t| t.0 == i).copied()
+                    });
+                    if let Some((i, x0, x1)) = track {
+                        self.menu_drag = Some(i);
+                        self.draw_menu(conn);
+                        return value_at(x, x0, x1).map(|v| Command::SetAdjust(i, v));
+                    }
+                }
+                Btn::MenuReset => {
+                    self.draw_menu(conn);
+                    return Some(Command::ResetAdjust);
+                }
+                Btn::MenuStep => {
+                    self.draw_menu(conn);
+                    // 5200+ 加、5300+ 减；行号 0 = 快进步长，1 = 音量步长
+                    let (row, dir) = if idx >= 5300 {
+                        (idx - 5300, -1)
+                    } else {
+                        (idx - 5200, 1)
+                    };
+                    return Some(Command::StepSetting(row, dir));
                 }
                 Btn::MenuRow => {
                     // 3000+ 按集数（暂无实现）、3100+ 按时长（接睡眠定时）
@@ -1115,12 +1274,22 @@ impl ControlBar {
                         return None;
                     }
                     let row = idx - 1000;
-                    self.sel[self.page] = row;
-                    let cmd = if self.page == 7 {
-                        // 顺序播放=关；单视频/全部/随机都先按「循环开」处理
-                        Some(Command::SetLoop(row != 0))
-                    } else {
-                        None
+                    eprintln!(
+                        "[bar] 设置面板点击 分组={} 行={row}",
+                        GROUPS.get(self.page).copied().unwrap_or("?")
+                    );
+                    let cmd = match self.page {
+                        // 声道：libvlc 运行时接口，立即生效
+                        0 => Some(Command::SetAudioChannel(row)),
+                        // HDR/杜比：换视频输出 + 硬解，需重开媒体
+                        1 => Some(Command::SetHdrMode(row)),
+                        // 解码：硬解/软解，需重开媒体
+                        3 => Some(Command::SetDecodeMode(row)),
+                        // 解封装：默认/原生，需重开媒体
+                        4 => Some(Command::SetDemuxMode(row)),
+                        // 循环播放：顺序=关；单视频/全部/随机都先按「循环开」处理
+                        7 => Some(Command::SetLoop(row != 0)),
+                        _ => None,
                     };
                     self.draw_menu(conn);
                     return cmd;
@@ -1329,6 +1498,15 @@ fn build_items(kind: MenuKind, snap: &Snapshot) -> Vec<MenuItem> {
         MenuKind::Episode => conv(&snap.episodes),
         MenuKind::More => Vec::new(),
     }
+}
+
+/// 滑杆轨道上的 x 换算成 -100..=100（中点 0 = 不变）。
+fn value_at(x: i16, x0: f64, x1: f64) -> Option<i32> {
+    if x1 <= x0 {
+        return None;
+    }
+    let t = ((x as f64 - x0) / (x1 - x0)).clamp(0.0, 1.0);
+    Some(((t * 200.0 - 100.0).round() as i32).clamp(-100, 100))
 }
 
 /// 官方单选圆圈：直径 16，选中 = 主色实心 + 白点，未选 = 1.4px 空心圈。
