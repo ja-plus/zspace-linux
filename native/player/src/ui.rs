@@ -75,11 +75,23 @@ pub struct AppWindow {
     screen_w: u16,
     screen_h: u16,
     last_click: Option<Instant>,
+    /// 点视频区之后控制栏的收起时刻，到点就把 `bar_auto_hidden` 置上
+    bar_hide_at: Option<Instant>,
+    /// 「用户让我好好看片」的闩锁：置上之后，即使暂停/在片头区间也不再自动弹出，
+    /// 直到鼠标再动或再点一下。不加这个闩锁会 hide→show→hide 反复闪
+    /// （暂停时 `!playing` 那条规则会立刻把控制栏又弹出来）。
+    bar_auto_hidden: bool,
+    /// 上一次收到的指针位置：同一位置的 MotionNotify 不算"用户在操作"
+    /// （X 会因为子窗口映射/取消映射补发同点 motion，拿来清闩锁会导致控制栏闪）
+    last_pointer: (i16, i16),
     /// 左右箭头快进快退步长（秒）与上下箭头音量步长（%），
     /// 由设置面板·个性化改，pump 时从快照同步过来
     seek_step: f64,
     volume_step: i32,
 }
+
+/// 控制栏"看完就收"的时长：点过画面、或鼠标不动，都按这个收
+const BAR_AUTOHIDE: Duration = Duration::from_secs(3);
 
 // X11 keysyms used below.
 const XK_SPACE: u32 = 0x0020;
@@ -187,6 +199,9 @@ impl AppWindow {
             screen_w,
             screen_h,
             last_click: None,
+            bar_hide_at: None,
+            bar_auto_hidden: false,
+            last_pointer: (0, 0),
             seek_step: 10.0,
             volume_step: 5,
             bar: None,
@@ -377,6 +392,10 @@ impl AppWindow {
             None => return,
         };
         let first_press = self.pressed.insert(keycode);
+        // 键盘也算"我在操作"：把控制栏叫出来（并取消点画面留下的收起闩锁）
+        self.last_activity = Instant::now();
+        self.bar_hide_at = None;
+        self.bar_auto_hidden = false;
 
         let cmd = match ks {
             XK_SPACE => {
@@ -472,7 +491,14 @@ impl AppWindow {
                     self.pressed.remove(&e.detail);
                 }
                 XEvent::MotionNotify(e) => {
-                    self.last_activity = Instant::now();
+                    // 同一个点重复上报（窗口映射变化时 X 会补发）不算操作
+                    let moved = (e.root_x, e.root_y) != self.last_pointer;
+                    self.last_pointer = (e.root_x, e.root_y);
+                    if moved {
+                        self.last_activity = Instant::now();
+                        self.bar_hide_at = None;
+                        self.bar_auto_hidden = false;
+                    }
                     if Some(e.event) == bar_id {
                         if let Some(bar) = self.bar.as_mut() {
                             if let Some(cmd) = bar.on_motion(&self.conn, e.event_x, e.event_y, snap) {
@@ -542,6 +568,9 @@ impl AppWindow {
                             .unwrap_or(false);
                         self.last_click = Some(now);
                         self.last_activity = now;
+                        // 点画面＝"我要看片"，控制栏 3 秒后自己收起来
+                        self.bar_auto_hidden = false;
+                        self.bar_hide_at = Some(now + BAR_AUTOHIDE);
                         if let Some(mut bar) = self.bar.take() {
                             bar.close_menu(&self.conn);
                             self.bar = Some(bar);
@@ -639,16 +668,29 @@ impl AppWindow {
             }
         }
 
-        // auto-hide: 3 s after the last mouse movement while playing
+        // 控制栏自动隐藏，两条来源：
+        //   1. 鼠标不动满 3 s（idle）；
+        //   2. 点过画面之后 3 s——这条**不看**暂停/片头提示那些豁免，
+        //      因为"点了画面"就是明确表示要看片，控制栏该收。
+        // 结束页/错误页仍然常驻（要用上面的重播/下一集）；弹层开着或正在拖也不收。
+        if let Some(at) = self.bar_hide_at {
+            if Instant::now() >= at {
+                self.bar_hide_at = None;
+                self.bar_auto_hidden = true;
+            }
+        }
         let idle = self.last_activity.elapsed();
-        let want = snap.pos_ms == 0
-            || !snap.playing
-            || snap.ended
+        // 必须常驻的：结束页/错误页（要用上面的按钮）、弹层开着、正在拖进度
+        let keep_for_state = snap.ended
             || snap.error.is_some()
-            || snap.skip.is_some()
-            || idle < Duration::from_secs(3)
             || self.bar.as_ref().map(|b| b.is_dragging()).unwrap_or(false)
             || self.bar.as_ref().map(|b| b.menu_open()).unwrap_or(false);
+        // 平时这些情况也该显示：刚开始 / 暂停 / 片头提示 / 鼠标还在动
+        let naturally = snap.pos_ms == 0
+            || !snap.playing
+            || snap.skip.is_some()
+            || idle < BAR_AUTOHIDE;
+        let want = keep_for_state || (!self.bar_auto_hidden && naturally);
         let bar_visible_before = self.bar.as_ref().map(|b| b.visible).unwrap_or(false);
         if let Some(bar) = self.bar.as_mut() {
             if want {
