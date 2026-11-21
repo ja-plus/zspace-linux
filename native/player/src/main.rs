@@ -499,6 +499,8 @@ struct PlayState {
     pending: Option<Pending>,
     /// 设置面板里真正生效的那些项（声道/硬软解/解封装/HDR/图像/步长/连播）
     settings: Settings,
+    /// 本地 seek 之后等核对的那一次（目标秒 + 发起时刻 + 已重试次数）
+    seek_watch: Option<SeekWatch>,
     /// 本次连播已经播完的集数（「按集数」定时用）
     episodes_played: u32,
     /// 已经在请求下一集，等新地址期间不要再触发一次
@@ -544,6 +546,7 @@ impl PlayState {
             stop_sent: false,
             pending: None,
             settings: Settings::default(),
+            seek_watch: None,
             episodes_played: 0,
             advancing: false,
             adjust_applied: false,
@@ -551,6 +554,14 @@ impl PlayState {
             adjust_tries: 0,
         }
     }
+}
+
+/// 本地 seek 的核对任务：VLC 只能在关键帧上落位，而且对不可 seek 的流
+/// （服务端转码、无 Range 的 HTTP）会静默失败，所以发完要回头看一眼。
+struct SeekWatch {
+    target: f64,
+    at: Instant,
+    tries: u8,
 }
 
 fn as_i64(v: &Value) -> Option<i64> {
@@ -970,6 +981,36 @@ fn apply_subtitle(engine: &vlc::Engine, st: &mut PlayState, index: Option<usize>
 }
 
 /// 原版在 seek 时发 `11/1`，由主进程重新请求 NAS 播放地址后回 `11/3`。
+/// seek 的正路：**先本地跳**（libvlc 直接按字节偏移跳，毫秒级），
+/// 600ms 后核对一次位置；只有本地跳不动（服务端转码流、HTTP 不支持 Range）
+/// 才回退到 `11/1` 让主进程重新出地址。
+///
+/// 以前所有 seek 都直接走 `11/1`：一个来回 + 重开媒体 + 重新缓冲，
+/// 所以点一下 ±10s 要卡一秒多。
+fn local_seek(engine: &mut vlc::Engine, st: &mut PlayState, target: f64) {
+    if st.current.is_none() {
+        return;
+    }
+    let len_ms = engine.length_ms();
+    let target = if len_ms > 0 {
+        target.min(len_ms as f64 / 1000.0)
+    } else {
+        target
+    };
+    let before = engine.time_ms();
+    engine.seek_ms((target * 1000.0) as i64);
+    st.seek_watch = Some(SeekWatch {
+        target,
+        at: Instant::now(),
+        tries: 0,
+    });
+    st.loading = false;
+    log(format!(
+        "seek → {target:.1}s（本地，跳前 {:.1}s）",
+        before as f64 / 1000.0
+    ));
+}
+
 fn request_server_seek(st: &mut PlayState, sock: &mut Socket, target: f64) {
     if st.current.is_none() {
         return;
@@ -1507,7 +1548,7 @@ fn handle_command(cmd: Command, engine: &mut vlc::Engine, st: &mut PlayState, so
         }
         Command::SeekBy(delta) => {
             let target = (engine.time_ms() as f64 / 1000.0 + delta).max(0.0);
-            request_server_seek(st, sock, target);
+            local_seek(engine, st, target);
         }
         Command::VolumeBy(delta) => {
             let volume = engine.volume();
@@ -1601,10 +1642,7 @@ fn handle_command(cmd: Command, engine: &mut vlc::Engine, st: &mut PlayState, so
             log(format!("倍速 → {rate:.2}x"));
         }
         Command::SeekTo(sec) => {
-            if st.current.is_some() {
-                engine.seek_ms((sec.max(0.0) * 1000.0) as i64);
-                log(format!("seek → {sec:.1}s"));
-            }
+            local_seek(engine, st, sec.max(0.0));
         }
         Command::SetRate(r) => {
             engine.set_rate(r.clamp(0.25, 4.0));
@@ -1840,6 +1878,38 @@ fn tick(engine: &mut vlc::Engine, st: &mut PlayState, sock: &mut Socket) {
             }
         }
     }
+    // 本地 seek 的核对：600ms 后看位置到没到。VLC 会对齐关键帧，
+    // 所以留 2.5s 余量；还没到就再来一轮，两轮都没到才回退 11/1。
+    if let Some(w) = &st.seek_watch {
+        if w.at.elapsed() >= Duration::from_millis(600) {
+            let (target, tries) = (w.target, w.tries);
+            let cur = time_ms as f64 / 1000.0;
+            let len_s = engine.length_ms() as f64 / 1000.0;
+            let near_end = len_s > 0.0 && target >= len_s - 1.5;
+            // 拖到最右端时播放会直接结束（STATE_ENDED），那也算落位，
+            // 否则会误判成"本地跳不动"再去要一次地址
+            let landed = state == vlc::STATE_ENDED
+                || (cur - target).abs() <= 2.5
+                || (near_end && cur >= len_s - 3.0);
+            if landed {
+                st.seek_watch = None;
+                // 落定了再报一次进度，避免拖动过程中每 350ms 都发
+                sock.send(progress_payload(st, engine));
+            } else if tries == 0 {
+                if let Some(w) = st.seek_watch.as_mut() {
+                    w.tries = 1;
+                    w.at = Instant::now();
+                }
+            } else {
+                log(format!(
+                    "本地 seek 没落到 {target:.1}s（当前 {cur:.1}s），回退 11/1 重新出地址"
+                ));
+                st.seek_watch = None;
+                request_server_seek(st, sock, target);
+            }
+        }
+    }
+
     if state == vlc::STATE_PLAYING && !st.tracks_applied {
         apply_tracks(engine, st);
     }

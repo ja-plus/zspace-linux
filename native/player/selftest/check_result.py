@@ -83,8 +83,11 @@ def main():
           all("audio_index" in m and "subtitle_index" in m for m in progress),
           "")
 
+    # 2026-11-21 起 seek 改成「先本地跳，跳不动才回退 11/1」：
+    # 普通文件（支持 Range）点 ±10s 不再向主进程要新地址，所以这里断言的是
+    # **没有** 11/1，而位置由本地 seek 走掉（日志里的「seek → …（本地）」核）。
     seek_req = [m for m in upstream if m.get("f_type") == 11 and m.get("s_type") == 1]
-    check("上行 11/1 请求重新出地址", len(seek_req) >= 1 and float(seek_req[-1].get("seek", 0)) >= 3,
+    check("普通文件 seek 不再发 11/1（本地跳）", len(seek_req) == 0,
           f"count={len(seek_req)} seek={[m.get('seek') for m in seek_req]}")
 
     audio_req = [m for m in upstream if m.get("f_type") == 6 and m.get("s_type") == 1]
@@ -135,7 +138,8 @@ def main():
     log_path = os.path.join(out, "player.log")
     log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.exists(log_path) else ""
     check("日志: 收到 playList", "收到播放列表: 1 项" in log)
-    check("日志: 发送 11/1 并收到 11/3", "发送 11/1 请求重新出地址" in log and "收到 11/3 重新出地址" in log)
+    check("日志: seek 走本地并记录前后位置",
+          "seek → " in log and "（本地，跳前 " in log and "本地 seek 没落到" not in log)
     check("日志: 发送 6/1 并收到 6/3", "发送 6/1 请求切换音轨" in log and "收到 6/3 音轨切换结果" in log)
     check("日志: 发送 11/2 并收到字幕结果", "发送 11/2 请求切换字幕" in log and "收到 11/3 字幕结果" in log)
     check("日志: 12/x 三条消息", all(k in log for k in ["收到剧集列表 12/1: 2 项", "收到字幕列表 12/2: 1 项", "收到合集信息 12/3"]))

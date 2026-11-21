@@ -11,6 +11,7 @@
 use crate::style::{self, IconSet, ACCENT, FG, FONT_SMALL, ICON_SIZE};
 use crate::{Command, MenuKind};
 use cairo::{Context, FontSlant, FontWeight, Format, ImageSurface};
+use std::time::Instant;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ConnectionExt as _, CreateWindowAux, EventMask, Gcontext, Window, WindowClass,
@@ -19,6 +20,9 @@ use x11rb::rust_connection::RustConnection;
 
 /// 控制栏高度：Windows 版实测 66px（标题栏 44 + 视频 718 + 控制栏 66 = 828）
 pub const BAR_H: u16 = 66;
+/// 进度条左右边距（实测 24）。绘制与命中必须用同一个值，
+/// 否则按下位置和手柄落点会差几像素，拖动时表现为"不跟手"。
+const SEEK_PAD: f64 = 24.0;
 /// 按钮位宽度：官方图标中心间距实测 56px
 const BTN_SLOT: f64 = 56.0;
 /// 倍速档位（官方 6 档，一位小数起步）
@@ -227,6 +231,11 @@ pub struct ControlBar {
     pub height: u16,
     pub visible: bool,
     dragging: bool,
+    /// 拖动进度条时的预览比例（0..1）。拖动中界面按它画，
+    /// 不等播放器回报位置——否则手柄只在快照刷新时才挪，跟手感很差。
+    drag_frac: Option<f64>,
+    /// 拖动中上一次真正下发的 seek，用来节流（本地 seek 也别每像素一次）
+    drag_seek_at: Option<Instant>,
     hits: Vec<Hit>,
     menu_hits: Vec<Hit>,
     menu: Option<MenuState>,
@@ -315,6 +324,8 @@ impl ControlBar {
             height: BAR_H,
             visible: false,
             dragging: false,
+            drag_frac: None,
+            drag_seek_at: None,
             hits: Vec::new(),
             menu_hits: Vec::new(),
             menu: None,
@@ -459,10 +470,23 @@ impl ControlBar {
     // ---------------------------------------------------------------- drawing
 
     pub fn draw(&mut self, conn: &RustConnection, snap: &Snapshot, force: bool) {
-        if !force && self.last.as_ref() == Some(snap) {
+        // 拖动中必须每帧重画（快照本身没变，但手柄位置变了）
+        if !force && self.drag_frac.is_none() && self.last.as_ref() == Some(snap) {
             return;
         }
         self.last = Some(snap.clone());
+        // 拖动中用鼠标位置覆盖进度，手柄和时码跟着指针走，不等播放器回报。
+        // 只有拖动时才克隆快照——这个函数在播放时每 20ms 跑一次，别白白分配。
+        let drag_snap;
+        let snap = match self.drag_frac {
+            Some(f) if snap.len_ms > 0 => {
+                let mut s = snap.clone();
+                s.pos_ms = (s.len_ms as f64 * f).round() as i64;
+                drag_snap = s;
+                &drag_snap
+            }
+            _ => snap,
+        };
         let w = self.width as i32;
         let h = self.height as i32;
         let mut surface = match ImageSurface::create(Format::ARgb32, w, h) {
@@ -522,8 +546,8 @@ impl ControlBar {
     fn draw_seek(&mut self, ctx: &Context, snap: &Snapshot, w: i32) {
         // Windows 版实测：左右边距 24，条在栏顶往下 5px，高 4px，
         // 轨迹圆角 2。静止时**不画滑块**，只有鼠标悬停进度条才浮出。
-        let left = 24.0;
-        let right = w as f64 - 24.0;
+        let left = SEEK_PAD;
+        let right = w as f64 - SEEK_PAD;
         let y = 5.0;
         let frac = if snap.len_ms > 0 {
             (snap.pos_ms as f64 / snap.len_ms as f64).clamp(0.0, 1.0)
@@ -545,8 +569,8 @@ impl ControlBar {
             ctx.set_source_rgb(ACCENT.0, ACCENT.1, ACCENT.2);
             let _ = ctx.fill();
         }
-        // hover 时才画一个 12px 的白点，跟官方一致（静态帧里没有滑块）
-        if self.hover == Some(Btn::Seek) {
+        // hover 或拖动时才画一个 12px 的白点，跟官方一致（静态帧里没有滑块）
+        if self.hover == Some(Btn::Seek) || self.dragging {
             let cx = left + (right - left) * frac;
             ctx.new_path();
             let _ = ctx.arc(cx, y + 2.0, 6.0, 0.0, std::f64::consts::TAU);
@@ -1325,7 +1349,13 @@ impl ControlBar {
 
     // ----------------------------------------------------------------- input
 
-    pub fn on_button(&mut self, x: i16, y: i16, snap: &Snapshot) -> Option<Command> {
+    pub fn on_button(
+        &mut self,
+        conn: &RustConnection,
+        x: i16,
+        y: i16,
+        snap: &Snapshot,
+    ) -> Option<Command> {
         self.anchor_x = x;
         for h in &self.hits {
             let (hx, hy, hw, hh) = h.rect;
@@ -1333,6 +1363,25 @@ impl ControlBar {
                 match h.btn {
                     Btn::Seek => {
                         self.dragging = true;
+                        self.drag_frac = self.frac_at(x, snap);
+                        self.drag_seek_at = Some(Instant::now());
+                        // 抓指针：拖的时候手往上抬出控制栏也不丢事件。
+                        // owner_events=false 让事件始终以控制栏为参照，
+                        // 于是 event_x 一直是栏内坐标。
+                        let _ = conn.grab_pointer(
+                            false,
+                            self.win,
+                            EventMask::BUTTON_PRESS
+                                | EventMask::BUTTON_RELEASE
+                                | EventMask::POINTER_MOTION
+                                | EventMask::BUTTON_MOTION,
+                            x11rb::protocol::xproto::GrabMode::ASYNC,
+                            x11rb::protocol::xproto::GrabMode::ASYNC,
+                            x11rb::NONE,
+                            0u32,
+                            0u32,
+                        );
+                        let _ = conn.flush();
                         return self.seek_at(x, snap);
                     }
                     Btn::VolumeSlider => return self.volume_at(x, hx, hw),
@@ -1373,9 +1422,20 @@ impl ControlBar {
         self.pending_menu.take()
     }
 
-    pub fn on_release(&mut self, x: i16, _y: i16, snap: &Snapshot) -> Option<Command> {
+    pub fn on_release(
+        &mut self,
+        conn: &RustConnection,
+        x: i16,
+        _y: i16,
+        snap: &Snapshot,
+    ) -> Option<Command> {
         if self.dragging {
             self.dragging = false;
+            self.drag_frac = None;
+            self.drag_seek_at = None;
+            let _ = conn.ungrab_pointer(0u32);
+            let _ = conn.flush();
+            // 松手定稿：这一次才真正落位（拖动中只做节流预览）
             return self.seek_at(x, snap);
         }
         None
@@ -1389,7 +1449,23 @@ impl ControlBar {
         snap: &Snapshot,
     ) -> Option<Command> {
         if self.dragging {
-            return self.seek_at(x, snap);
+            // 界面：手柄立刻跟到指针（不等播放器回报）
+            let frac = self.frac_at(x, snap);
+            self.drag_frac = frac;
+            // 播放器：节流下发本地 seek，画面大致跟着走，但不至于每个像素
+            // 都去 flush 一次解码器（那正是拖动卡顿的来源）
+            const DRAG_SEEK_MS: u128 = 350;
+            let due = self
+                .drag_seek_at
+                .map(|t| t.elapsed().as_millis() >= DRAG_SEEK_MS)
+                .unwrap_or(true);
+            if due {
+                if let Some(f) = frac {
+                    self.drag_seek_at = Some(Instant::now());
+                    return Some(Command::SeekTo(snap.len_ms as f64 / 1000.0 * f));
+                }
+            }
+            return None;
         }
         // 官方按钮有 hover 态图标，这里按命中区切图并重绘
         let mut hovered = None;
@@ -1407,13 +1483,18 @@ impl ControlBar {
         None
     }
 
-    fn seek_at(&self, x: i16, snap: &Snapshot) -> Option<Command> {
-        if snap.len_ms <= 0 || self.width <= 36 {
+    fn frac_at(&self, x: i16, snap: &Snapshot) -> Option<f64> {
+        if snap.len_ms <= 0 || self.width <= 48 {
             return None;
         }
-        let left = 18.0;
-        let right = self.width as f64 - 18.0;
-        let frac = ((x as f64 - left) / (right - left)).clamp(0.0, 1.0);
+        // 与 draw_seek 完全同一套边距（之前是 18 对 24，点下去手柄会跳开几像素）
+        let left = SEEK_PAD;
+        let right = self.width as f64 - SEEK_PAD;
+        Some(((x as f64 - left) / (right - left)).clamp(0.0, 1.0))
+    }
+
+    fn seek_at(&self, x: i16, snap: &Snapshot) -> Option<Command> {
+        let frac = self.frac_at(x, snap)?;
         Some(Command::SeekTo(snap.len_ms as f64 / 1000.0 * frac))
     }
 

@@ -15,6 +15,7 @@ native/player/selftest/media/
 native/player/selftest/out/
 native/player/selftest/out-settings/
 native/player/selftest/out-continuity/
+native/player/selftest/out-seek/
 
 # 临时与中间产物
 *.part

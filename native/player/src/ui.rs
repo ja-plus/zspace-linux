@@ -511,7 +511,7 @@ impl AppWindow {
                             // 不能「关掉再立刻打开」（那就是点了没反应）
                             let was_open = bar.menu_kind();
                             bar.close_menu(&self.conn);
-                            let cmd = bar.on_button(e.event_x, e.event_y, snap);
+                            let cmd = bar.on_button(&self.conn, e.event_x, e.event_y, snap);
                             let pending = bar.take_pending_menu();
                             if let Some(kind) = pending {
                                 if was_open != Some(kind) {
@@ -544,7 +544,7 @@ impl AppWindow {
                 XEvent::ButtonRelease(e) => {
                     if Some(e.event) == bar_id {
                         if let Some(bar) = self.bar.as_mut() {
-                            if let Some(cmd) = bar.on_release(e.event_x, e.event_y, snap) {
+                            if let Some(cmd) = bar.on_release(&self.conn, e.event_x, e.event_y, snap) {
                                 self.dispatch(cmd, tx);
                             }
                         }
