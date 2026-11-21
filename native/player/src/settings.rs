@@ -37,6 +37,11 @@ pub struct Settings {
     pub seek_step: f64,
     /// 上下箭头音量步长（百分比）
     pub volume_step: i32,
+    /// 循环播放（面板 4 项）：0 顺序 · 1 单视频循环 · 2 全部循环 · 3 随机循环
+    pub loop_mode: usize,
+    /// 连播集数（面板「定时播放 → 按集数」）：
+    /// 0 = 关闭（播完当前集停），N = 本段共播 N 集后停，255 = 一直连播
+    pub auto_next: u8,
 }
 
 impl Default for Settings {
@@ -49,6 +54,8 @@ impl Default for Settings {
             adjust: [0; 4],
             seek_step: 10.0,
             volume_step: 5,
+            loop_mode: 0,
+            auto_next: 0,
         }
     }
 }
@@ -113,6 +120,25 @@ impl Settings {
     pub fn reset_adjust(&mut self) {
         self.adjust = [0; 4];
     }
+
+    /// 当前这一集播完后，还要不要接着播下一集？
+    /// `played` = 本次连播已经播完的集数（含刚播完的这集）。
+    pub fn should_advance(&self, played: u32) -> bool {
+        match self.auto_next {
+            0 => false,
+            255 => true,
+            n => played < n as u32,
+        }
+    }
+
+    /// 到列表末尾后是否要绕回/随机继续（全部循环 / 随机循环）。
+    pub fn wraps_list(&self) -> bool {
+        matches!(self.loop_mode, 2 | 3)
+    }
+
+    pub fn replay_current(&self) -> bool {
+        self.loop_mode == 1
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +164,36 @@ mod tests {
         assert!(s.media_options().contains(&":vout=gl,any".to_string()));
         s.hdr = 2;
         assert!(s.media_options().contains(&":vout=gl,any".to_string()));
+    }
+
+    #[test]
+    fn auto_next_counts_finished_episodes() {
+        let mut s = Settings::default();
+        // 关闭：播完就停
+        assert!(!s.should_advance(1));
+        // 「播放完本集」= 播 1 集后停
+        s.auto_next = 1;
+        assert!(!s.should_advance(1));
+        // 「播放 3 集」= 前两集播完要继续，第三集播完停
+        s.auto_next = 3;
+        assert!(s.should_advance(1));
+        assert!(s.should_advance(2));
+        assert!(!s.should_advance(3));
+        // 一直连播
+        s.auto_next = 255;
+        assert!(s.should_advance(99));
+    }
+
+    #[test]
+    fn loop_modes() {
+        let mut s = Settings::default();
+        assert!(!s.replay_current() && !s.wraps_list()); // 顺序
+        s.loop_mode = 1;
+        assert!(s.replay_current()); // 单视频循环
+        s.loop_mode = 2;
+        assert!(s.wraps_list()); // 全部循环
+        s.loop_mode = 3;
+        assert!(s.wraps_list()); // 随机循环
     }
 
     #[test]

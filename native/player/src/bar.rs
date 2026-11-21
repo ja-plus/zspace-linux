@@ -133,6 +133,10 @@ pub struct Snapshot {
     pub set_adjust: [i32; 4],
     pub set_seek_step: f64,
     pub set_volume_step: i32,
+    /// 循环播放模式：0 顺序 · 1 单视频 · 2 全部 · 3 随机
+    pub set_loop_mode: usize,
+    /// 连播集数：0 关闭 · N 播 N 集停 · 255 一直连播
+    pub set_auto_next: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -961,10 +965,7 @@ impl ControlBar {
             4 => self.page_desc_radios(ctx, DEMUX_OPTS, snap.set_demux, pw, None),
             5 => self.page_steppers(ctx, snap),
             6 => self.page_shortcuts(ctx, pw),
-            7 => {
-                let idx = if snap.looping { 1 } else { 0 };
-                self.page_desc_radios(ctx, LOOP_OPTS, idx, pw, None)
-            }
+            7 => self.page_desc_radios(ctx, LOOP_OPTS, snap.set_loop_mode, pw, None),
             _ => self.page_timer(ctx, snap, pw),
         }
     }
@@ -1183,7 +1184,9 @@ impl ControlBar {
             let row = i / 2;
             let cx = SIDE_W + 39.0 + col as f64 * 250.0;
             let cy = 186.0 + row as f64 * 50.0;
-            radio(ctx, cx, cy, false);
+            // 选中＝当前连播集数就是这一档（「播放完本集」= 1 集）
+            let selected = snap.set_auto_next == [1u8, 2, 3, 5][i];
+            radio(ctx, cx, cy, selected);
             self.text_a(ctx, name, cx + 24.0, cy + FONT_CN / 2.8, FONT_CN, (0.88, 0.88, 0.88, 1.0));
             self.menu_hits.push(Hit {
                 rect: ((cx - 16.0) as i16, (cy - 20.0) as i16, 220, 40),
@@ -1270,8 +1273,10 @@ impl ControlBar {
                         return Some(Command::SetSleepTimer(mins));
                     }
                     if idx >= 3000 {
+                        // 「按集数」：播放完本集 / 2 集 / 3 集 / 5 集
+                        let n = [1u8, 2, 3, 5][idx - 3000];
                         self.draw_menu(conn);
-                        return None;
+                        return Some(Command::SetAutoNext(n));
                     }
                     let row = idx - 1000;
                     eprintln!(
@@ -1287,8 +1292,8 @@ impl ControlBar {
                         3 => Some(Command::SetDecodeMode(row)),
                         // 解封装：默认/原生，需重开媒体
                         4 => Some(Command::SetDemuxMode(row)),
-                        // 循环播放：顺序=关；单视频/全部/随机都先按「循环开」处理
-                        7 => Some(Command::SetLoop(row != 0)),
+                        // 循环播放：四档真实语义（顺序/单视频/全部/随机）
+                        7 => Some(Command::SetLoopMode(row)),
                         _ => None,
                     };
                     self.draw_menu(conn);

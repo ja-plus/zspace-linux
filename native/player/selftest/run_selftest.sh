@@ -21,7 +21,7 @@ echo "== 2/8 生成样片 =="
 if [ ! -f "$MEDIA/multitrack.mkv" ]; then
   printf '1\n00:00:00,500 --> 00:00:04,000\nEnglish subtitle line one\n\n2\n00:00:05,000 --> 00:00:09,000\nEnglish subtitle line two\n\n' > "$MEDIA/sub1.srt"
   printf '1\n00:00:00,500 --> 00:00:04,000\n中文字幕一号\n\n2\n00:00:05,000 --> 00:00:09,000\n中文字幕二号\n\n' > "$MEDIA/sub2.srt"
-  ffmpeg -hide_banner -loglevel error -y \
+  ffmpeg -nostdin -hide_banner -loglevel error -y \
     -f lavfi -i testsrc2=size=960x540:rate=25:duration=45 \
     -f lavfi -i sine=frequency=440:duration=45 \
     -f lavfi -i sine=frequency=880:duration=45 \

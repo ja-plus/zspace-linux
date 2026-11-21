@@ -21,17 +21,17 @@
 | `btnFormat`（清晰度/码流） | blurayWhite2x | `7/1` 选码流 | ✅ 弹层列 `7/5` 码流，选中发 `7/1` |
 | `btnFullScreen` / 退出全屏 | fullScreenWhite2x / exitFullScreenWhite2x | 本地窗口 | ✅ 控制栏按钮 + F 键 + 双击 |
 | `btnSmallWindow` / 还原 | smallWindow2x / smallWindowReset2x | 本地窗口缩放 | ⬜ 未做 |
-| `btnMore` | moreWhite2x | 打开 ConfigPopup | 🟡 弹层只有循环播放 + 睡眠定时；画面调节/信息/分享未做 |
+| `btnMore` | moreWhite2x | 打开 ConfigPopup | 🟡 弹层只有循环播放 + 睡眠定时；设置面板里另有画面调节/声道/解码等（见下）；信息/分享未做 |
 | `IntroOutroFloating`（片头片尾跳转浮层） | IntroOutroFloating.png | `skip.start` / `skip.end` | ✅ 右下小卡片，带剩余秒数，点击 seek |
 
 ## 2. 弹层
 
 | 官方弹层 | 内容 | 协议 | 我们现状 |
 |---|---|---|---|
-| `ConfigPopup`（设置面板） | 清晰度、音轨、字幕、解码方式、兼容模式、HDR、Dolby、倍速、音量、循环、睡眠定时、快捷键、信息、分享、画面调节 | 混合（`7/x`、`6/x`、`11/x` + 本地） | 🟡 720×490 两栏面板已做：声道/图像/解码/解封装/HDR·杜比/循环/定时/个性化步长已接通（2026-11-21）；连播策略、字幕样式、快捷键开关、分享、直播未做 |
+| `ConfigPopup`（设置面板） | 清晰度、音轨、字幕、解码方式、兼容模式、HDR、Dolby、倍速、音量、循环、睡眠定时、快捷键、信息、分享、画面调节 | 混合（`7/x`、`6/x`、`11/x` + 本地） | 🟡 720×490 两栏面板已做，**九组全部接通**（2026-11-21）：声道/图像/解码/解封装/HDR·杜比/循环（四档语义）/定时（按集数+按时长）/个性化步长；快捷键页与官方一样只读。字幕样式、分享、直播未做 |
 | `ConfigPopup` 画面调节 | 亮度/对比度/饱和度/色相 + 重置（`btnReset`） | 本地 VLC `video_set_adjust` | ✅ `libvlc_video_set_adjust_float`，−100..100 中点不变，可点可拖，写完读回校验 |
 | `ConfigPopup` 解码 | `硬解` / `软解`、`AVCodec` / `VLC` 解复用、兼容模式 | 本地 VLC | ✅ 媒体选项 `:avcodec-hw=any|none`、`:demux=avformat`、`:vout=gl,any`，改完按当前进度重开媒体 |
-| `VideoListPopup`（选集） | 剧集列表、升/降序、搜索、显示序号/文件名、片头片尾、连播策略（`After1/2/3/5 Ep`、`AfterCurrent`、`AllPlay`、随机/顺序/单集） | `12/1` 列表 + `3/1` 切集 | ⬜ 未做 |
+| `VideoListPopup`（选集） | 剧集列表、升/降序、搜索、显示序号/文件名、片头片尾、连播策略（`After1/2/3/5 Ep`、`AfterCurrent`、`AllPlay`、随机/顺序/单集） | `12/1` 列表 + `3/1` 切集 | 🟡 列表与切集已做；**连播策略**（按集数 1/2/3/5 + 四档循环）落到设置面板并真实生效；升/降序、搜索、显示文件名未做 |
 | `SubtitlePopup` | 添加本地（`10/1`）、添加 NAS、在线搜索（`9/x`）、删除 | `10/x`、`9/x` | ⬜ 未做 |
 | `SubtitleSetPopup` | 字幕延迟、字号、位置、颜色 | `11/2` 带 `subtitle_setting` | ⬜ 未做 |
 | `SubtitleSearchPopup` | 搜索框 + 结果列表 + 下载 | `9/1`~`9/7` | ⬜ 未做 |

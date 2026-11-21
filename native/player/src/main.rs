@@ -30,6 +30,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bar::Snapshot;
 use ui::{AppWindow, UiOptions};
 
+/// 循环播放模式名（日志与面板一致）
+pub const LOOP_NAMES: [&str; 4] = ["顺序播放", "单视频循环", "全部循环", "随机循环"];
+
 /// 控制栏弹层类型（bar.rs 与 main.rs 共用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
@@ -62,8 +65,10 @@ pub enum Command {
     SelectSubtitle(i64),
     PlayEpisode(usize),
     ToggleLoop,
-    /// 直接设定循环播放开关（设置面板用）
-    SetLoop(bool),
+    /// 循环播放模式（设置面板 4 项）：0 顺序 · 1 单视频 · 2 全部 · 3 随机
+    SetLoopMode(usize),
+    /// 连播集数：0 关闭 · N 播完 N 集停 · 255 一直连播
+    SetAutoNext(u8),
     /// 睡眠定时循环：关闭 → 30 分钟 → 60 分钟 → 关闭。
     CycleSleepTimer,
     /// 直接设定睡眠定时（分钟），0 = 关闭
@@ -492,8 +497,12 @@ struct PlayState {
     error: Option<String>,
     stop_sent: bool,
     pending: Option<Pending>,
-    /// 设置面板里真正生效的那些项（声道/硬软解/解封装/HDR/图像/步长）
+    /// 设置面板里真正生效的那些项（声道/硬软解/解封装/HDR/图像/步长/连播）
     settings: Settings,
+    /// 本次连播已经播完的集数（「按集数」定时用）
+    episodes_played: u32,
+    /// 已经在请求下一集，等新地址期间不要再触发一次
+    advancing: bool,
     /// 本次会话的 `adjust` 是否已落到 vout 上（vout 建好之前写不进去）
     adjust_applied: bool,
     adjust_retry_at: Option<Instant>,
@@ -535,6 +544,8 @@ impl PlayState {
             stop_sent: false,
             pending: None,
             settings: Settings::default(),
+            episodes_played: 0,
+            advancing: false,
             adjust_applied: false,
             adjust_retry_at: None,
             adjust_tries: 0,
@@ -659,6 +670,12 @@ fn start_item(
     st.tracks_applied = false;
     st.finished = false;
     st.stop_sent = false;
+    // 新的一集起来了：连播的"等新地址"状态解除
+    st.advancing = false;
+    if new_session {
+        // 用户主动换片/换集：按集数的计数重新开始
+        st.episodes_played = 0;
+    }
     st.tracks_deadline = Instant::now() + Duration::from_secs(20);
     if new_session {
         st.started_ack = false;
@@ -875,6 +892,8 @@ fn snapshot_of(engine: &vlc::Engine, st: &PlayState) -> Snapshot {
         set_adjust: st.settings.adjust,
         set_seek_step: st.settings.seek_step,
         set_volume_step: st.settings.volume_step,
+        set_loop_mode: st.settings.loop_mode,
+        set_auto_next: st.settings.auto_next,
     }
 }
 
@@ -1133,6 +1152,39 @@ fn request_episode_switch(st: &mut PlayState, sock: &mut Socket, delta: i32) {
             if delta > 0 { 0 } else { len - 1 }
         }
     };
+    request_episode_at(st, sock, target);
+}
+
+/// 按绝对索引切集（连播/随机循环用）。越界就什么都不做。
+/// 随机循环挑一集：只要不是当前这集就行。不引入 rand 依赖，
+/// 用「时间 + 已播集数」搅一个值，够随机也够确定（测试里能复现分布）。
+fn random_other_episode(len: usize, current: usize, salt: u32) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let mut x = nanos ^ (salt.wrapping_mul(2654435761)) ^ (current as u32).wrapping_mul(40503);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    let pick = (x as usize) % (len - 1);
+    // 跳过当前这集
+    if pick >= current {
+        pick + 1
+    } else {
+        pick
+    }
+}
+
+fn request_episode_at(st: &mut PlayState, sock: &mut Socket, target: usize) {
+    let len = st.episode_list.len();
+    if target >= len {
+        log(format!("剧集索引 {target} 越界（共 {len} 集）"));
+        return;
+    }
     let item = st.episode_list[target].clone();
     let file_path = episode_file_path(&item).to_string();
     let encrypted = item.get("encrypted_path").and_then(|v| v.as_str()).unwrap_or("");
@@ -1592,12 +1644,28 @@ fn handle_command(cmd: Command, engine: &mut vlc::Engine, st: &mut PlayState, so
             request_episode_switch(st, sock, i as i32 - cur);
         }
         Command::ToggleLoop => {
-            st.looping = !st.looping;
-            log(format!("循环播放：{}", if st.looping { "开" } else { "关" }));
+            // 更多弹层那个「循环播放」开关：顺序 ⇄ 全部循环
+            st.settings.loop_mode = if st.settings.wraps_list() { 0 } else { 2 };
+            st.looping = st.settings.loop_mode != 0;
+            log(format!("循环播放：{}", LOOP_NAMES[st.settings.loop_mode]));
         }
-        Command::SetLoop(on) => {
-            st.looping = on;
-            log(format!("循环播放：{}", if on { "开" } else { "关" }));
+        Command::SetLoopMode(i) => {
+            st.settings.loop_mode = i.min(3);
+            st.looping = st.settings.loop_mode != 0;
+            log(format!("循环播放：{}", LOOP_NAMES[st.settings.loop_mode]));
+        }
+        Command::SetAutoNext(n) => {
+            st.settings.auto_next = n;
+            // 重新选「按集数」就从这一集开始重新数
+            st.episodes_played = 0;
+            log(format!(
+                "连播：{}",
+                match n {
+                    0 => "关闭（播完当前集停）".to_string(),
+                    255 => "一直连播".to_string(),
+                    n => format!("本段共播 {n} 集后停"),
+                }
+            ));
         }
         Command::Replay => {
             st.finished = false;
@@ -1788,17 +1856,71 @@ fn tick(engine: &mut vlc::Engine, st: &mut PlayState, sock: &mut Socket) {
 
     if state == vlc::STATE_ENDED && !st.finished {
         log("播放结束");
+        // 4/3 是位置报告，每集结束都发；1/3 是「停止播放」，
+        // 只有真的要停下来时才发——连播中途发 1/3，主进程会当成播放会话结束
+        // 直接把连接收掉（自测就撞到过：切到第 2 集后 12 秒连接被关）。
         sock.send(progress_payload(st, engine));
-        if let Some(uri) = st.current_uri.clone() {
-            sock.send(json!({"f_type": 1, "s_type": 3, "url": uri}));
-        }
-        if st.looping {
-            log("循环播放：回到开头");
+        // 单视频循环：原地重播，不动剧集
+        if st.settings.replay_current() {
+            log(format!("循环播放：{}，回到开头", LOOP_NAMES[st.settings.loop_mode]));
             engine.seek_ms(0);
             engine.play();
             st.finished = false;
             st.stop_sent = false;
             return;
+        }
+        st.episodes_played += 1;
+        let len = st.episode_list.len();
+        let at_end = match st.episode_index {
+            Some(i) => i + 1 >= len,
+            None => true,
+        };
+        // 连播：还有下一集，且「按集数」还没播够
+        let want_next = !at_end && (st.settings.should_advance(st.episodes_played) || st.settings.wraps_list());
+        if want_next && !st.advancing {
+            let next = match st.episode_index {
+                Some(i) => i + 1,
+                None => 0,
+            };
+            log(format!(
+                "连播：已播 {} 集，切下一集（index={next}/{len}）",
+                st.episodes_played
+            ));
+            st.advancing = true;
+            st.loading = true;
+            st.finished = false;
+            request_episode_at(st, sock, next);
+            return;
+        }
+        // 到列表末尾后按循环模式绕回去
+        if at_end && len > 1 && st.settings.wraps_list() && !st.advancing {
+            let target = if st.settings.loop_mode == 3 {
+                random_other_episode(len, st.episode_index.unwrap_or(0), st.episodes_played)
+            } else {
+                0
+            };
+            log(format!(
+                "{}：回到第 {} 集（index={target}/{len}）",
+                LOOP_NAMES[st.settings.loop_mode],
+                target + 1
+            ));
+            st.advancing = true;
+            st.loading = true;
+            st.finished = false;
+            request_episode_at(st, sock, target);
+            return;
+        }
+        if !at_end {
+            log(format!(
+                "连播已停：本段播完 {} 集（列表还有 {} 集）",
+                st.episodes_played,
+                len - st.episode_index.map(|i| i + 1).unwrap_or(len)
+            ));
+        }
+        if !st.stop_sent {
+            if let Some(uri) = st.current_uri.clone() {
+                sock.send(json!({"f_type": 1, "s_type": 3, "url": uri}));
+            }
         }
         st.stop_sent = true;
         st.finished = true;
