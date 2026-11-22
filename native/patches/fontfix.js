@@ -17,7 +17,9 @@
  *      U+E000-F8FF，图标字体不受影响），字面用系统里的思源黑体；
  *   2. 把它**前插**到每个元素的字体栈最前面：中文一律走黑体，
  *      拉丁字母、等宽、图标仍然用元素原本指定的字体；
- *   3. 顺手把带全角逗号的 inline font-family 改写掉（原来的修法保留）。
+ *   3. 西文同理：再声明一个只覆盖西文字形的族 ZS-LATIN，命中衬线族
+ *      （Times/Georgia/serif…）或根本没有字体栈时前插；等宽族放行；
+ *   4. 顺手把带全角逗号的 inline font-family 改写掉（原来的修法保留）。
  *
  * 注意：`@font-face` 直接复用 "Times New Roman" 这类**已安装族名**在 Chromium
  * 里不生效（实测），所以必须是"新族名 + 前插"，不能覆盖同名族。
@@ -34,7 +36,10 @@
   var BROKEN = /，/; // 全角逗号：整串被当成一个字体名的标志
   // 中文字形区段（不含 U+E000-F8FF 私用区，否则会抢掉图标字体的字形）
   var CJK_RANGE = 'U+2E80-2EFF,U+3000-303F,U+3400-4DBF,U+4E00-9FFF,U+F900-FAFF,U+FF00-FFEF';
-  var CJK_FAMILY = /ZS-CJK|Microsoft YaHei|微软雅黑|Source Han Sans|思源黑体|Noto Sans CJK|PingFang/i;
+  // 拉丁/西文：同样只覆盖西文字形区段，避免动到图标（私用区）
+  var LATIN_RANGE = 'U+0020-007E,U+00A0-024F,U+02B0-02FF,U+2000-206F,U+20A0-20CF';
+  // 等宽字体单独放行：代码/日志要保留等宽，不能被换成 Arial
+  var MONO_FAMILY = /mono|Consolas|Menlo|Courier|Monaco|Terminal|等宽/i;
   var hits = 0;
   var fixed = 0;
 
@@ -47,7 +52,12 @@
       'src:local("SourceHanSansSC-Regular"),local("Source Han Sans SC"),' +
       'local("思源黑体"),local("NotoSansCJKsc-Regular"),' +
       'local("Noto Sans CJK SC"),local("SourceHanSansCN-Regular"),' +
-      'local("Source Han Sans CN");unicode-range:' + CJK_RANGE + '}';
+      'local("Source Han Sans CN");unicode-range:' + CJK_RANGE + '}' +
+      // 西文兜底：只要命中的是衬线族（Times/Georgia/serif…）或者根本没有字体栈，
+      // 就把西文换成无衬线。Arial 本身在 winfonts 里有，命中它没问题。
+      '@font-face{font-family:ZS-LATIN;' +
+      'src:local("Arial"),local("Liberation Sans"),local("DejaVu Sans"),' +
+      'local("Nimbus Sans"),local("Helvetica");unicode-range:' + LATIN_RANGE + '}';
     (document.head || document.documentElement).appendChild(st);
   }
 
@@ -70,8 +80,16 @@
     var cs;
     try { cs = getComputedStyle(el); } catch (e) { return; }
     var ff = cs.fontFamily || '';
-    if (!ff || CJK_FAMILY.test(ff)) return;
-    el.style.setProperty('font-family', 'ZS-CJK,' + ff, 'important');
+    if (MONO_FAMILY.test(ff)) return;              // 等宽放行（代码/日志）
+    // 图标字体放行：按**字体族**判断，不看 class ——
+    // 有的图标字体用连字（ASCII 的 "home" 画成房子），改了族就成字母了；
+    // 但 class 里带 icon 的普通文字仍要修，所以不能按 class 放行。
+    if (/element-icons|iconfont|icon-?font|material\s*icons|fontawesome|glyphicon/i.test(ff)) return;
+    // 西文一律无衬线，中文一律黑体。不按"猜这个族会不会落到衬线"来做，
+    // 因为实测过：winfonts 里的 Arial/Times 都没有中文字形，而 fontconfig
+    // 又会按"与 Times 相似"把中文配到思源宋体——从 CSS 上根本看不出来。
+    // 直接前插两个只覆盖字形区段的族最稳：图标（私用区）和等宽不受影响。
+    el.style.setProperty('font-family', 'ZS-LATIN,ZS-CJK,' + (ff || 'sans-serif'), 'important');
     el.__zsCjk = 1;
     fixed++;
   }
