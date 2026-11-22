@@ -74,7 +74,10 @@
   // 否则会平白多出几万个 inline style。
   function fixGlyphs(el) {
     if (!el || el.nodeType !== 1) return;
-    if (el.__zsCjk) return;                       // 已经处理过，别重复取 computed style
+    // 不能用"处理过"的标记来判断：Vue 重新渲染时会把 inline style 覆盖回去，
+    // 标记还在、样式已经没了，于是又变回衬线（实测踩过）。
+    // 直接看当前 inline 值，不是我们设的就再修一次。
+    if ((el.style && el.style.fontFamily || '').indexOf('ZS-LATIN') === 0) return;
     var tag = el.tagName;
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
     var cs;
@@ -90,12 +93,19 @@
     // 又会按"与 Times 相似"把中文配到思源宋体——从 CSS 上根本看不出来。
     // 直接前插两个只覆盖字形区段的族最稳：图标（私用区）和等宽不受影响。
     el.style.setProperty('font-family', 'ZS-LATIN,ZS-CJK,' + (ff || 'sans-serif'), 'important');
-    el.__zsCjk = 1;
     fixed++;
   }
 
+  function deepSweep(tag) {
+    var before = fixed;
+    if (document.documentElement) sweep(document.documentElement, true);
+    console.log('[font] @' + tag + ' 修了 ' + (fixed - before) + ' 个元素（累计 ' + fixed + '）');
+  }
+
   function sweep(root, deep) {
-    if (!root || root.nodeType !== 1) return;
+    // 11 = DOCUMENT_FRAGMENT_NODE（ShadowRoot），必须放行，
+    // 否则 web component 里的文字永远扫不到（踩过：递归进去立刻 return）
+    if (!root || (root.nodeType !== 1 && root.nodeType !== 11)) return;
     fixInline(root);
     if (deep) fixGlyphs(root);
     var list;
@@ -104,7 +114,10 @@
       var el = list[i];
       fixInline(el);
       if (deep) fixGlyphs(el);
+      // web component 的字样式在 shadow root 里，querySelectorAll 穿不过去
+      if (deep && el.shadowRoot) sweep(el.shadowRoot, true);
     }
+    if (deep && root.shadowRoot && root.shadowRoot !== root) sweep(root.shadowRoot, true);
   }
 
   function boot() {
@@ -117,13 +130,21 @@
       }
       sweep(html, false);
     }
-    // 首屏扫描要遍历所有元素取 computed style，等差不多挂完再跑一遍
-    var deep = function () { if (html) sweep(html, true); };
-    setTimeout(deep, 400);
-    setTimeout(deep, 1500);
-    if (hits || fixed) {
-      console.log('[font] unified ' + hits + ' inline stack(s), ' + fixed + ' glyph stack(s)');
+    // 首屏扫描要遍历所有元素取 computed style，等差不多挂完再跑
+    setTimeout(function () { deepSweep('400ms'); }, 400);
+    setTimeout(function () { deepSweep('1.5s'); }, 1500);
+    for (var k = 1; k <= 5; k++) {
+      (function (t) { setTimeout(function () { deepSweep(t); }, t); })(1500 + k * 1600);
     }
+    // 兜底：Vue 路由切换/列表重排会不断把样式写回去。
+    // 因为"是否已处理"是看当前 inline 值，已经修过的元素只做一次字符串比较，
+    // 不取 computed style，所以全量扫描很便宜。
+    var fast = setInterval(function () { deepSweep('tick'); }, 2000);
+    setTimeout(function () {
+      clearInterval(fast);
+      setInterval(function () { deepSweep('slow'); }, 10000);
+    }, 60000);
+    console.log('[font] unified ' + hits + ' inline stack(s)');
   }
 
   var pending = 0;
@@ -131,7 +152,7 @@
     new MutationObserver(function (muts) {
       for (var i = 0; i < muts.length; i++) {
         var m = muts[i];
-        if (m.type === 'attributes') { fixInline(m.target); continue; }
+        if (m.type === 'attributes') { fixInline(m.target); fixGlyphs(m.target); continue; }
         for (var j = 0; j < m.addedNodes.length; j++) sweep(m.addedNodes[j], true);
       }
       // 批量插入（Vue 一次渲染几百个节点）时别再同步跑一遍全量
