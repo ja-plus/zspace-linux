@@ -2387,3 +2387,19 @@ Bash 调用里。
 - 包内 `app/zs-fontfix.js` 5875 B、含 5 处 `ZS-CJK`，与仓库 `native/patches/fontfix.js`
   逐字节一致（`cmp` 核对）。
 - 装完**必须重启应用**才生效（字体在 dom-ready 注入）。
+
+### 补充：西文衬线（native.105）
+
+- 上一版只做了 `ZS-CJK`（中文区段），用户反馈**英文**仍衬线 → 加 `ZS-LATIN`。
+- 做法：`@font-face{font-family:ZS-LATIN;src:local("Arial"),local("Liberation Sans")…;
+  unicode-range:U+0020-007E,U+00A0-024F,U+02B0-02FF,U+2000-206F,U+20A0-20CF}`，
+  和 ZS-CJK 一起前插：`font-family: ZS-LATIN, ZS-CJK, <原栈> !important`。
+- 关键取舍：不再猜"这个族会不会落到衬线"，一律前插（从 CSS 上看不出来：
+  Arial/Times 在 winfonts 里没有中文字形，fontconfig 又按"像 Times"排）。
+- 放行两类：等宽（mono/Consolas/Menlo/Courier…）、图标（按**字体族**
+  element-icons/iconfont/fontawesome…，**不能按 class**——class 带 icon 的普通
+  文字也要修，而连字型图标字体改了族会变成字母）。
+- Chrome headless 实测：no-family/Times/serif/Arial/icon-class 五行英文全部无衬线，
+  Mono 仍等宽，图标元素不变。
+- 产物：`native.105`（112M，SHA256 `5cd52e6a…d1a51cb`），包内 `zs-fontfix.js`
+  7525 B、含 3 处 `ZS-LATIN`，与仓库逐字节一致。**装完需重启应用**。
