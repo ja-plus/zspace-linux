@@ -2403,3 +2403,22 @@ Bash 调用里。
   Mono 仍等宽，图标元素不变。
 - 产物：`native.105`（112M，SHA256 `5cd52e6a…d1a51cb`），包内 `zs-fontfix.js`
   7525 B、含 3 处 `ZS-LATIN`，与仓库逐字节一致。**装完需重启应用**。
+
+### 补充：native.106（前插没生效的三个原因）
+
+- 证据来源：`~/.config/zspace/clientConsole.txt` 里有
+  `[font] unified 1 inline stack(s), 0 glyph stack(s)` —— 前插一个都没生效，
+  而渲染进程还加载着 `segoeui.ttf`（说明那些元素根本没被改到）。
+  这行日志本身也是 bug：打在定时扫描之前，看不到后续。
+- 三个原因（都修了）：
+  1. `__zsCjk` "已处理" 标记：Vue 重新渲染会覆盖 inline style，标记还在、样式没了，
+     于是不再修 → 改成看**当前 inline 值**是否以 `ZS-LATIN` 开头；
+  2. `sweep()` 开头 `nodeType !== 1` 直接返回，而 **ShadowRoot 是 11** →
+     web component 里的文字永远扫不到；
+  3. 只在头 10 秒扫几轮，路由切换/列表重排后写回去的样式没人管 →
+     改成 2 秒一轮（60 秒后 10 秒一轮），已修元素只做字符串比较，成本极低。
+- 日志：每轮打 `[font] @tick 修了 N 个（累计 M）`，写在 clientConsole.txt，
+  下次排查直接看这个文件。
+- 验证（Chrome）：元素 300ms 后被 JS 改回 Times → 下一轮又改回 ZS-LATIN,...；
+  shadow root 内的 <p> 同样被前插。
+- 产物 native.106：112M，SHA256 `fd1eaaf6…a9d912`，包内脚本 8950 B、与仓库一致。
