@@ -2351,3 +2351,30 @@ Bash 调用里。
   Installed-Size 421748 KiB；自检 A/B/C 全 PASS。
 - 包内 `uzplayer/zspace-player` = `ecce1e95…`，与本机构建一致。
 - 相对 native.102：控制栏按 `_NET_ACTIVE_WINDOW` 决定显隐（不再压别的应用）。
+
+## 2026-11-22 中文衬线体（宋体）：用「新族名 + unicode-range 前插」修掉
+
+- 背景：用户截图反馈「软件里还是有不少衬线字体」。上一次（11-18）修的是**西文**衬线
+  （全角逗号导致整串字体名失效 → 西文落 Times），这次是**中文**成了宋体。
+- 根因（本次实测确认）：
+  - 机器上装了 winfonts（Arial / Times New Roman，**没有中文字形**），字体栈里的
+    Arial/Helvetica 都能命中，于是中文只能走"缺字回退"；
+  - fontconfig 按"与 Times 相似"排序，中文就落到 **思源宋体**（SourceHanSerifSC）。
+    证据：应用渲染进程（pid 128136）的 `/proc/<pid>/maps` 里同时有 source-han-cjk 的
+    Sans 和 **Serif**，还有 arial.ttf；
+  - 关键反差：`fc-match "Arial:lang=zh-cn:charset=4e2d"` 本身返回思源黑体，但
+    Chromium 的缺字回退按族相似度排序，实际拿到的是宋体。
+- 试过并否掉：`@font-face{font-family:"Times New Roman";...}` 想覆盖**已安装族名**
+  —— Chromium 里不生效（实测像素一致，没变化）。`local()` 本身可用。
+- 最终修法（`native/patches/fontfix.js` 重写）：
+  1. 声明一个**只覆盖中文字形**的族 `ZS-CJK`（`src: local(思源黑体各别名)`，
+     `unicode-range` **排除私用区 U+E000-F8FF**，图标字体不受影响）；
+  2. 把 `ZS-CJK` **前插**到每个元素已有的字体栈最前面（`font-family: ZS-CJK, <原栈>!important`），
+     已经有中文族（微软雅黑/思源黑体/Noto Sans CJK/PingFang）的跳过；
+     处理过的元素打 `__zsCjk` 标记，避免反复取 computed style；
+  3. 保留 11-18 的全角逗号 inline 改写；深层扫描在 400ms/1500ms 各跑一次，
+     之后靠 MutationObserver（500ms 防抖）兜住 Vue 后插入的节点。
+- 效果（Chrome headless 同版本 Blink 实测）：宋体族/Arial/Times/全角逗号 四行的中文
+  全部变黑体；Times 行的拉丁 `abc` **仍是衬线**（各自字体保留）；图标行不受影响。
+  量化：ZS-CJK 版 vs 黑体参考 RMSE 0.0587，黑体 vs 宋体参考 0.114（差值来自保留的拉丁衬线）。
+- 注意：改的是注入脚本，**必须重启应用**才生效（dom-ready 时注入）。

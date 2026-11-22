@@ -1,24 +1,26 @@
 /* 统一中文/西文字体栈（渲染进程注入，由 background.js 在每个 webContents 的
  * dom-ready 阶段执行）。
  *
- * 现象：页面上中文是黑体、西文（数字、英文单词）却是 Times New Roman 那样的
- * 衬线体，同一个界面里两种字型混排。
+ * 现象：页面上大量中文是宋体/思源宋体那种衬线体，同一个界面里字型不统一。
  *
- * 根因（2026-11-18 用 CDP 的 CSS.getPlatformFontsForNode 直读实际渲染字体）：
- *   NAS 页面把根节点的字体栈写成了**全角逗号**：
- *     <div id="app" style='font-family: "Microsoft YaHei，Arial，Verdana，sans-serif";'>
- *   Chromium 把整串当成一个字体名，必然找不到，于是
- *     · 西文 → UA 默认字体 Times New Roman（衬线）
- *     · 中文 → 回退 Source Han Sans SC（黑体）
- *   Windows 上 UA 默认字体是 Arial 一类的无衬线，所以官方没发现这个问题。
- *   同一份页面在 Wine 里因为默认回退落在 Noto Sans CJK SC，也看不出来。
+ * 根因（2026-11-22 复现确认）：
+ *   · NAS 页面把根节点的字体栈写成了**全角逗号**：
+ *       <div id="app" style='font-family: "Microsoft YaHei，Arial，Verdana，sans-serif";'>
+ *     Chromium 把整串当成一个字体名，必然找不到；
+ *   · 机器上装了 winfonts（Arial / Times New Roman 这些**没有中文字形**的字体），
+ *     字体栈里的 Arial、Helvetica 一类都能命中，于是中文只能走"缺字回退"；
+ *     fontconfig 按"与 Times 相似"排序，中文就落到了思源宋体（衬线）。
+ *   Windows 上 Arial 自带中文回退、也不存在这套 winfonts，所以官方没暴露。
  *
- * 做法（只改 font-family，不碰别的样式）：
- *   1. 给 <html> 打上统一栈 → 让"继承来的"文字不再落到 UA 默认的衬线体；
- *   2. 把带全角逗号的 inline font-family 就地改写为同一个栈（!important，
- *      因为它是 inline 声明，普通规则盖不住）；
- *   3. MutationObserver 兜住 Vue 后插入/重写的节点。
- * 图标字体（iconfont）的元素自己有 font-family，且不含全角逗号，不会被命中。
+ * 做法：
+ *   1. 声明一个**只覆盖中文字形**的族 `ZS-CJK`（unicode-range 排除私用区
+ *      U+E000-F8FF，图标字体不受影响），字面用系统里的思源黑体；
+ *   2. 把它**前插**到每个元素的字体栈最前面：中文一律走黑体，
+ *      拉丁字母、等宽、图标仍然用元素原本指定的字体；
+ *   3. 顺手把带全角逗号的 inline font-family 改写掉（原来的修法保留）。
+ *
+ * 注意：`@font-face` 直接复用 "Times New Roman" 这类**已安装族名**在 Chromium
+ * 里不生效（实测），所以必须是"新族名 + 前插"，不能覆盖同名族。
  */
 (function () {
   if (window.__zsFontFix) return;
@@ -30,7 +32,24 @@
               '"Source Han Sans CN","PingFang SC",Arial,"Helvetica Neue",' +
               'Helvetica,sans-serif';
   var BROKEN = /，/; // 全角逗号：整串被当成一个字体名的标志
+  // 中文字形区段（不含 U+E000-F8FF 私用区，否则会抢掉图标字体的字形）
+  var CJK_RANGE = 'U+2E80-2EFF,U+3000-303F,U+3400-4DBF,U+4E00-9FFF,U+F900-FAFF,U+FF00-FFEF';
+  var CJK_FAMILY = /ZS-CJK|Microsoft YaHei|微软雅黑|Source Han Sans|思源黑体|Noto Sans CJK|PingFang/i;
   var hits = 0;
+  var fixed = 0;
+
+  function injectFace() {
+    if (document.getElementById('zs-cjk-face')) return;
+    var st = document.createElement('style');
+    st.id = 'zs-cjk-face';
+    st.textContent =
+      '@font-face{font-family:ZS-CJK;' +
+      'src:local("SourceHanSansSC-Regular"),local("Source Han Sans SC"),' +
+      'local("思源黑体"),local("NotoSansCJKsc-Regular"),' +
+      'local("Noto Sans CJK SC"),local("SourceHanSansCN-Regular"),' +
+      'local("Source Han Sans CN");unicode-range:' + CJK_RANGE + '}';
+    (document.head || document.documentElement).appendChild(st);
+  }
 
   function fixInline(el) {
     var ff = el.style && el.style.fontFamily;
@@ -40,34 +59,69 @@
     return true;
   }
 
-  function sweep(root) {
+  // 把 ZS-CJK 前插到元素自己的字体栈前面。
+  // 只处理"字体栈里没有中文字族"的元素：已经有微软雅黑/思源黑体的不用动，
+  // 否则会平白多出几万个 inline style。
+  function fixGlyphs(el) {
+    if (!el || el.nodeType !== 1) return;
+    if (el.__zsCjk) return;                       // 已经处理过，别重复取 computed style
+    var tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+    var cs;
+    try { cs = getComputedStyle(el); } catch (e) { return; }
+    var ff = cs.fontFamily || '';
+    if (!ff || CJK_FAMILY.test(ff)) return;
+    el.style.setProperty('font-family', 'ZS-CJK,' + ff, 'important');
+    el.__zsCjk = 1;
+    fixed++;
+  }
+
+  function sweep(root, deep) {
     if (!root || root.nodeType !== 1) return;
     fixInline(root);
+    if (deep) fixGlyphs(root);
     var list;
-    try { list = root.querySelectorAll('[style]'); } catch (e) { return; }
-    for (var i = 0; i < list.length; i++) fixInline(list[i]);
+    try { list = root.querySelectorAll('*'); } catch (e) { return; }
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      fixInline(el);
+      if (deep) fixGlyphs(el);
+    }
   }
 
   function boot() {
+    injectFace();
     var html = document.documentElement;
     if (html) {
       var cur = html.style.fontFamily || '';
-      if (cur.indexOf('Microsoft YaHei') < 0) html.style.setProperty('font-family', CANON, 'important');
-      sweep(html);
+      if (cur.indexOf('Microsoft YaHei') < 0) {
+        html.style.setProperty('font-family', CANON, 'important');
+      }
+      sweep(html, false);
     }
-    // Vue 首屏常在 DOMContentLoaded 之后才挂载，补两轮
-    setTimeout(function () { sweep(document.documentElement); }, 800);
-    setTimeout(function () { sweep(document.documentElement); }, 2500);
-    if (hits) console.log('[font] unified ' + hits + ' inline font-family declaration(s)');
+    // 首屏扫描要遍历所有元素取 computed style，等差不多挂完再跑一遍
+    var deep = function () { if (html) sweep(html, true); };
+    setTimeout(deep, 400);
+    setTimeout(deep, 1500);
+    if (hits || fixed) {
+      console.log('[font] unified ' + hits + ' inline stack(s), ' + fixed + ' glyph stack(s)');
+    }
   }
 
+  var pending = 0;
   try {
     new MutationObserver(function (muts) {
       for (var i = 0; i < muts.length; i++) {
         var m = muts[i];
-        if (m.type === 'attributes') fixInline(m.target);
-        else for (var j = 0; j < m.addedNodes.length; j++) sweep(m.addedNodes[j]);
+        if (m.type === 'attributes') { fixInline(m.target); continue; }
+        for (var j = 0; j < m.addedNodes.length; j++) sweep(m.addedNodes[j], true);
       }
+      // 批量插入（Vue 一次渲染几百个节点）时别再同步跑一遍全量
+      if (pending) return;
+      pending = setTimeout(function () {
+        pending = 0;
+        sweep(document.documentElement, true);
+      }, 500);
     }).observe(document.documentElement, {
       childList: true, subtree: true, attributes: true, attributeFilter: ['style']
     });
