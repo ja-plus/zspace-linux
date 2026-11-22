@@ -2378,3 +2378,12 @@ Bash 调用里。
   全部变黑体；Times 行的拉丁 `abc` **仍是衬线**（各自字体保留）；图标行不受影响。
   量化：ZS-CJK 版 vs 黑体参考 RMSE 0.0587，黑体 vs 宋体参考 0.114（差值来自保留的拉丁衬线）。
 - 注意：改的是注入脚本，**必须重启应用**才生效（dom-ready 时注入）。
+
+## 2026-11-22 打包 native.104（中文字体统一黑体）
+
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.104-1_amd64.deb`
+  **112M**；SHA256 `edb9a9e070a1dc48a7161ecec0174d95c1c3f0c0cc7c2096308b68ad0006c6fe`；
+  Installed-Size 421752 KiB；自检全 PASS。
+- 包内 `app/zs-fontfix.js` 5875 B、含 5 处 `ZS-CJK`，与仓库 `native/patches/fontfix.js`
+  逐字节一致（`cmp` 核对）。
+- 装完**必须重启应用**才生效（字体在 dom-ready 注入）。
