@@ -21,7 +21,13 @@ Usage:
   9. Install zspace-mount-monitor as bin/ZSpaceMountMonitor, rclone as
      bin/ZSpaceMount, and the official filter.txt into bin/filter.txt.
  10. Install zs-fontfix.js next to background.js and inject it into every
-     webContents on dom-ready (unify the serif Latin fallback, see FONT_PATCHES).
+     webContents on dom-ready (unify the serif Latin fallback, including nested
+     same-origin iframes such as the notebook page/TinyMCE editor; see FONT_PATCHES).
+ 11. Install zs-open-source-notice.js and inject it on the same dom-ready hook:
+     rewrite the device-side "$message" update toast ("已经是最新的版本了" /
+     "你有新的版本可以进行升级" + en variants) to a fixed "此版本为开源实现，
+     不随官方版本更新" notice, because the about/updates page is served by the
+     NAS and its i18n bundle can't be patched in the client payload (see NOTICE_PATCHES).
 
 Idempotent. Validates JS syntax before writing when a JS engine is available
 (`ZS_NODE` env, or `node` in PATH; the Electron binary works with
@@ -543,8 +549,9 @@ LEGACY = {
 # Windows/Wine 的 UA 默认字体恰好是无衬线的，所以官方没暴露这个问题。
 #
 # 修法：给每个 webContents 在 dom-ready 阶段注入 zs-fontfix.js —— 该脚本给
-# <html> 打统一字体栈，并把带全角逗号的 inline font-family 就地改写。
-# 只动 font-family，图标字体的元素不含全角逗号，不会被命中。
+# <html> 打统一字体栈，把带全角逗号的 inline font-family 就地改写，并递归进入
+# 同源 iframe（记事本页 frm_notebook 和 TinyMCE 的 about:blank 编辑 iframe）。
+# 只动 font-family，图标字体和等宽字体按字体族放行。
 FONT_PATCHES = [
     ("font-unify",
      'i.app.on("web-contents-created",(e,t)=>{t.setWindowOpenHandler(({url:e})=>{',
@@ -554,6 +561,24 @@ FONT_PATCHES = [
      'catch(x){return void console.log("[font] fixer unreadable: "+x.message)}'
      't.on("dom-ready",()=>{t.executeJavaScript(_zf,!0)'
      '.catch(x=>console.log("[font] inject failed: "+x.message))})})(),'
+     't.setWindowOpenHandler(({url:e})=>{'),
+]
+
+# 写死「开源实现」更新提示：复用 font-unify 已建立的 web-contents-created
+# 注入点，在 dom-ready 里额外注入第二个脚本 zs-open-source-notice.js。
+# 锚点是 font 注入完成后紧跟的 `t.setWindowOpenHandler` —— 必须唯一。
+# legacy 兼容：如果某个产物用的是未打 font patch 的旧锚点，也给出升级路径。
+NOTICE_PATCHES = [
+    ("open-source-notice",
+     't.on("dom-ready",()=>{t.executeJavaScript(_zf,!0)'
+     '.catch(x=>console.log("[font] inject failed: "+x.message))})})(),'
+     't.setWindowOpenHandler(({url:e})=>{',
+     't.on("dom-ready",()=>{t.executeJavaScript(_zf,!0)'
+     '.catch(x=>console.log("[font] inject failed: "+x.message));'
+     'let _zn;try{_zn=require("fs").readFileSync(require("path").join(__dirname,"zs-open-source-notice.js"),"utf8")}'
+     'catch(x){return void console.log("[notice] script unreadable: "+x.message)}'
+     't.executeJavaScript(_zn,!0)'
+     '.catch(x=>console.log("[notice] inject failed: "+x.message))})})(),'
      't.setWindowOpenHandler(({url:e})=>{'),
 ]
 
@@ -633,6 +658,18 @@ def install_fontfix():
     print(f'[font] installed {dst} ({os.path.getsize(dst)} bytes)')
 
 
+def install_notice():
+    """写死开源提示脚本，放在 background.js 旁边（__dirname 即 app 根）。"""
+    src = os.path.join(HERE, 'open-source-notice.js')
+    if not os.path.isfile(src):
+        print(f'[notice] ERROR: {src} missing')
+        sys.exit(3)
+    dst = os.path.join(APP, 'zs-open-source-notice.js')
+    if os.path.abspath(src) != os.path.abspath(dst):
+        shutil.copyfile(src, dst)
+    print(f'[notice] installed {dst} ({os.path.getsize(dst)} bytes)')
+
+
 def install_so():
     if not SO_SRC:
         print('[so] no source given, skip')
@@ -700,8 +737,10 @@ if __name__ == '__main__':
     apply_patches('tray', TRAY_PATCHES)
     apply_patches('keeplogin', KEEP_LOGIN_PATCHES)
     apply_patches('font', FONT_PATCHES)
+    apply_patches('notice', NOTICE_PATCHES)
     strip_win32_bindings()
     install_fontfix()
+    install_notice()
     install_so()
     install_player()
     install_sync()

@@ -1,174 +1,196 @@
-/* 统一中文/西文字体栈（渲染进程注入，由 background.js 在每个 webContents 的
+/* 统一字体：系统字体优先（渲染进程注入，由 background.js 在每个 webContents 的
  * dom-ready 阶段执行）。
  *
- * 现象：页面上大量中文是宋体/思源宋体那种衬线体，同一个界面里字型不统一。
+ * 现象：页面上中英文混排出现衬线体，和 Windows 官方客户端不一致。
  *
- * 根因（2026-11-22 复现确认）：
- *   · NAS 页面把根节点的字体栈写成了**全角逗号**：
+ * 根因：
+ *   · NAS 页面把根节点字体栈写成全角逗号：
  *       <div id="app" style='font-family: "Microsoft YaHei，Arial，Verdana，sans-serif";'>
  *     Chromium 把整串当成一个字体名，必然找不到；
- *   · 机器上装了 winfonts（Arial / Times New Roman 这些**没有中文字形**的字体），
- *     字体栈里的 Arial、Helvetica 一类都能命中，于是中文只能走"缺字回退"；
- *     fontconfig 按"与 Times 相似"排序，中文就落到了思源宋体（衬线）。
- *   Windows 上 Arial 自带中文回退、也不存在这套 winfonts，所以官方没暴露。
+ *   · 页面/UA 兜底字体里有 Arial、Times 这类字体：英文落到 Times（衬线），
+ *     中文再按 fontconfig 的“相似”排序落到宋体，于是一个界面两种字型。
+ *   · 2026-11-23 补充：记事本页本身是 iframe（frm_notebook），TinyMCE 编辑区
+ *     又是里面的一层 about:blank iframe。executeJavaScript 只注入主 document，
+ *     原来的扫描不进 iframe，所以编辑区里的 h1 / 14pt 仍是衬线体。
  *
- * 做法：
- *   1. 声明一个**只覆盖中文字形**的族 `ZS-CJK`（unicode-range 排除私用区
- *      U+E000-F8FF，图标字体不受影响），字面用系统里的思源黑体；
- *   2. 把它**前插**到每个元素的字体栈最前面：中文一律走黑体，
- *      拉丁字母、等宽、图标仍然用元素原本指定的字体；
- *   3. 西文同理：再声明一个只覆盖西文字形的族 ZS-LATIN，命中衬线族
- *      （Times/Georgia/serif…）或根本没有字体栈时前插；等宽族放行；
- *   4. 顺手把带全角逗号的 inline font-family 改写掉（原来的修法保留）。
- *
- * 注意：`@font-face` 直接复用 "Times New Roman" 这类**已安装族名**在 Chromium
- * 里不生效（实测），所以必须是"新族名 + 前插"，不能覆盖同名族。
+ * 做法（2026-11-22 改为系统字体优先，不再硬编码具体字体；11-23 支持 iframe）：
+ *   1. 去掉 Arial / 微软雅黑 / 思源黑体的硬编码，也不再劫持 @font-face；
+ *      统一用 CSS 标准族名 `system-ui`，让 Chromium 走 fontconfig，
+ *      完全遵从系统/桌面环境设置的字体（本机 deepin 99-deepin.conf → 思源黑体）；
+ *   2. 把 `system-ui,sans-serif` 前插到每个元素的字体栈最前面：
+ *      页面写死的 Times/Arial 自动让位给系统字体；
+ *   3. 等宽（mono/Consolas/...）与图标字体放行，它们跟随系统 mono 设置；
+ *   4. 带全角逗号的 inline font-family 就地改写成系统字体栈；
+ *   5. 前插幂等：先剥掉已有的 system-ui/sans-serif 前缀再拼，
+ *      避免每轮扫描把 computed 栈反复拼接导致字体栈无限变长（实测曾累积 20+ 次）；
+ *   6. 对主 document 及所有可访问的 iframe 递归执行同一套逻辑，
+ *      并监听 iframe load + 周期重扫，覆盖 TinyMCE 动态创建的编辑 iframe。
  */
 (function () {
   if (window.__zsFontFix) return;
   window.__zsFontFix = 1;
 
-  // 顺序与官方 Windows 客户端一致（页面本来就想用微软雅黑），后面依次是
-  // 各发行版常见的黑体，最后才是通用 sans-serif —— 保证任何机器都落到无衬线。
-  var CANON = '"Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",' +
-              '"Source Han Sans CN","PingFang SC",Arial,"Helvetica Neue",' +
-              'Helvetica,sans-serif';
+  // 系统字体优先：system-ui 走 fontconfig，遵从系统设置；sans-serif 仅作兜底。
+  // 不再出现 Microsoft YaHei / 思源黑体等具体字体名；页面里的 Arial 会被剥掉。
+  var SYSTEM_STACK = 'system-ui,sans-serif';
   var BROKEN = /，/; // 全角逗号：整串被当成一个字体名的标志
-  // 中文字形区段（不含 U+E000-F8FF 私用区，否则会抢掉图标字体的字形）
-  var CJK_RANGE = 'U+2E80-2EFF,U+3000-303F,U+3400-4DBF,U+4E00-9FFF,U+F900-FAFF,U+FF00-FFEF';
-  // 拉丁/西文：同样只覆盖西文字形区段，避免动到图标（私用区）
-  var LATIN_RANGE = 'U+0020-007E,U+00A0-024F,U+02B0-02FF,U+2000-206F,U+20A0-20CF';
-  // 等宽字体单独放行：代码/日志要保留等宽，不能被换成 Arial
   var MONO_FAMILY = /mono|Consolas|Menlo|Courier|Monaco|Terminal|等宽/i;
-  var hits = 0;
-  var fixed = 0;
+  var ICON_FAMILY = /element-icons|iconfont|icon-?font|material\s*icons|fontawesome|glyphicon|zspacefont/i;
+  // 从页面原有栈里剥掉的项：我们自己前插过的前缀（含旧版遗留 ZS-CJK/ZS-LATIN）
+  // 和明确不要的 Arial。system-ui 已经在最前面，这些留着只会污染栈。
+  var DROP = /^\s*(system-ui|sans-serif|ZS-LATIN|ZS-CJK|Arial)\s*$/i;
 
-  function injectFace() {
-    if (document.getElementById('zs-cjk-face')) return;
-    var st = document.createElement('style');
-    st.id = 'zs-cjk-face';
-    st.textContent =
-      '@font-face{font-family:ZS-CJK;' +
-      'src:local("SourceHanSansSC-Regular"),local("Source Han Sans SC"),' +
-      'local("思源黑体"),local("NotoSansCJKsc-Regular"),' +
-      'local("Noto Sans CJK SC"),local("SourceHanSansCN-Regular"),' +
-      'local("Source Han Sans CN");unicode-range:' + CJK_RANGE + '}' +
-      // 西文兜底：只要命中的是衬线族（Times/Georgia/serif…）或者根本没有字体栈，
-      // 就把西文换成无衬线。Arial 本身在 winfonts 里有，命中它没问题。
-      '@font-face{font-family:ZS-LATIN;' +
-      'src:local("Arial"),local("Liberation Sans"),local("DejaVu Sans"),' +
-      'local("Nimbus Sans"),local("Helvetica");unicode-range:' + LATIN_RANGE + '}';
-    (document.head || document.documentElement).appendChild(st);
-  }
-
-  function fixInline(el) {
-    var ff = el.style && el.style.fontFamily;
-    if (!ff || !BROKEN.test(ff)) return false;
-    el.style.setProperty('font-family', CANON, 'important');
-    hits++;
-    return true;
-  }
-
-  // 把 ZS-CJK 前插到元素自己的字体栈前面。
-  // 只处理"字体栈里没有中文字族"的元素：已经有微软雅黑/思源黑体的不用动，
-  // 否则会平白多出几万个 inline style。
-  function fixGlyphs(el) {
-    if (!el || el.nodeType !== 1) return;
-    // 不能用"处理过"的标记来判断：Vue 重新渲染时会把 inline style 覆盖回去，
-    // 标记还在、样式已经没了，于是又变回衬线（实测踩过）。
-    // 直接看当前 inline 值，不是我们设的就再修一次。
-    if ((el.style && el.style.fontFamily || '').indexOf('ZS-LATIN') === 0) return;
-    var tag = el.tagName;
-    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
-    var cs;
-    try { cs = getComputedStyle(el); } catch (e) { return; }
-    var ff = cs.fontFamily || '';
-    if (MONO_FAMILY.test(ff)) return;              // 等宽放行（代码/日志）
-    // 图标字体放行：按**字体族**判断，不看 class ——
-    // 有的图标字体用连字（ASCII 的 "home" 画成房子），改了族就成字母了；
-    // 但 class 里带 icon 的普通文字仍要修，所以不能按 class 放行。
-    if (/element-icons|iconfont|icon-?font|material\s*icons|fontawesome|glyphicon/i.test(ff)) return;
-    // 西文一律无衬线，中文一律黑体。不按"猜这个族会不会落到衬线"来做，
-    // 因为实测过：winfonts 里的 Arial/Times 都没有中文字形，而 fontconfig
-    // 又会按"与 Times 相似"把中文配到思源宋体——从 CSS 上根本看不出来。
-    // 直接前插两个只覆盖字形区段的族最稳：图标（私用区）和等宽不受影响。
-    el.style.setProperty('font-family', 'ZS-LATIN,ZS-CJK,' + (ff || 'sans-serif'), 'important');
-    fixed++;
-  }
-
-  function deepSweep(tag) {
-    var before = fixed;
-    if (document.documentElement) sweep(document.documentElement, true);
-    console.log('[font] @' + tag + ' 修了 ' + (fixed - before) + ' 个元素（累计 ' + fixed + '）');
-  }
-
-  function sweep(root, deep) {
-    // 11 = DOCUMENT_FRAGMENT_NODE（ShadowRoot），必须放行，
-    // 否则 web component 里的文字永远扫不到（踩过：递归进去立刻 return）
-    if (!root || (root.nodeType !== 1 && root.nodeType !== 11)) return;
-    fixInline(root);
-    if (deep) fixGlyphs(root);
-    var list;
-    try { list = root.querySelectorAll('*'); } catch (e) { return; }
-    for (var i = 0; i < list.length; i++) {
-      var el = list[i];
-      fixInline(el);
-      if (deep) fixGlyphs(el);
-      // web component 的字样式在 shadow root 里，querySelectorAll 穿不过去
-      if (deep && el.shadowRoot) sweep(el.shadowRoot, true);
+  function install(win, doc) {
+    if (!win || !doc || !doc.documentElement || doc.__zsFontFixInstalled) return;
+    try {
+      doc.__zsFontFixInstalled = 1;
+      win.__zsFontFix = 1;
+    } catch (e) {
+      return;
     }
-    if (deep && root.shadowRoot && root.shadowRoot !== root) sweep(root.shadowRoot, true);
-  }
 
-  function boot() {
-    injectFace();
-    var html = document.documentElement;
-    if (html) {
-      var cur = html.style.fontFamily || '';
-      if (cur.indexOf('Microsoft YaHei') < 0) {
-        html.style.setProperty('font-family', CANON, 'important');
+    var hits = 0;
+    var fixed = 0;
+
+    function stripOwn(ff) {
+      if (!ff) return '';
+      var parts = String(ff).split(',');
+      var kept = [];
+      for (var i = 0; i < parts.length; i++) {
+        if (!DROP.test(parts[i])) kept.push(parts[i].replace(/^\s+|\s+$/g, ''));
       }
-      sweep(html, false);
+      return kept.join(',');
     }
-    // 首屏扫描要遍历所有元素取 computed style，等差不多挂完再跑
-    setTimeout(function () { deepSweep('400ms'); }, 400);
-    setTimeout(function () { deepSweep('1.5s'); }, 1500);
-    for (var k = 1; k <= 5; k++) {
-      (function (t) { setTimeout(function () { deepSweep(t); }, t); })(1500 + k * 1600);
-    }
-    // 兜底：Vue 路由切换/列表重排会不断把样式写回去。
-    // 因为"是否已处理"是看当前 inline 值，已经修过的元素只做一次字符串比较，
-    // 不取 computed style，所以全量扫描很便宜。
-    var fast = setInterval(function () { deepSweep('tick'); }, 2000);
-    setTimeout(function () {
-      clearInterval(fast);
-      setInterval(function () { deepSweep('slow'); }, 10000);
-    }, 60000);
-    console.log('[font] unified ' + hits + ' inline stack(s)');
-  }
 
-  var pending = 0;
-  try {
-    new MutationObserver(function (muts) {
-      for (var i = 0; i < muts.length; i++) {
-        var m = muts[i];
-        if (m.type === 'attributes') { fixInline(m.target); fixGlyphs(m.target); continue; }
-        for (var j = 0; j < m.addedNodes.length; j++) sweep(m.addedNodes[j], true);
+    // 全角逗号的 inline 栈整串失效：直接换成系统字体栈
+    function fixInline(el) {
+      var ff = el.style && el.style.fontFamily;
+      if (!ff || !BROKEN.test(ff)) return false;
+      el.style.setProperty('font-family', SYSTEM_STACK, 'important');
+      hits++;
+      return true;
+    }
+
+    // 把系统字体栈前插到元素字体栈最前面（幂等）
+    function fixGlyphs(el) {
+      if (!el || el.nodeType !== 1) return;
+      // 已经是我们设的值就跳过；Vue 重渲染覆盖后会重新进来修。
+      if (((el.style && el.style.fontFamily) || '').indexOf('system-ui') === 0) return;
+      var tag = el.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+      var cs;
+      try { cs = win.getComputedStyle(el); } catch (e) { return; }
+      var ff = cs.fontFamily || '';
+      if (MONO_FAMILY.test(ff)) return;          // 等宽跟随系统 mono 设置
+      if (ICON_FAMILY.test(ff)) return;          // 图标字体不能被改成文字
+      var rest = stripOwn(ff);
+      el.style.setProperty('font-family', SYSTEM_STACK + (rest ? ',' + rest : ''), 'important');
+      fixed++;
+    }
+
+    function sweep(root, deep) {
+      // 11 = DOCUMENT_FRAGMENT_NODE（ShadowRoot），必须放行
+      if (!root || (root.nodeType !== 1 && root.nodeType !== 11)) return;
+      fixInline(root);
+      if (deep) fixGlyphs(root);
+      var list;
+      try { list = root.querySelectorAll('*'); } catch (e) { return; }
+      for (var i = 0; i < list.length; i++) {
+        var el = list[i];
+        fixInline(el);
+        if (deep) fixGlyphs(el);
+        if (deep && el.shadowRoot) sweep(el.shadowRoot, true);
       }
-      // 批量插入（Vue 一次渲染几百个节点）时别再同步跑一遍全量
-      if (pending) return;
-      pending = setTimeout(function () {
-        pending = 0;
-        sweep(document.documentElement, true);
-      }, 500);
-    }).observe(document.documentElement, {
-      childList: true, subtree: true, attributes: true, attributeFilter: ['style']
-    });
-  } catch (e) { /* 观察失败只影响后插入的节点，首屏仍然修好 */ }
+      if (deep && root.shadowRoot && root.shadowRoot !== root) sweep(root.shadowRoot, true);
+    }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
+    function deepSweep(tag) {
+      if (!doc.documentElement) return;
+      var before = fixed;
+      sweep(doc.documentElement, true);
+      console.log('[font] @' + tag + ' 修了 ' + (fixed - before) + ' 个元素（累计 ' + fixed + '）');
+    }
+
+    // 同源 iframe 递归安装：记事本页和 TinyMCE 编辑区都在这里。
+    // 跨域 iframe 的 contentDocument 会抛 SecurityError，直接跳过。
+    function installFrames() {
+      var frames;
+      try { frames = doc.querySelectorAll('iframe,frame'); } catch (e) { return; }
+      for (var i = 0; i < frames.length; i++) {
+        (function (frame) {
+          try {
+            var fw = frame.contentWindow;
+            var fd = frame.contentDocument || (fw && fw.document);
+            if (!fw || !fd) return;
+            // 编辑 iframe 会重建 document，load 时再装一次（document 上有幂等标记）。
+            if (!frame.__zsFontFrameBound) {
+              frame.__zsFontFrameBound = 1;
+              frame.addEventListener('load', function () {
+                var f = this;
+                try {
+                  install(f.contentWindow, f.contentDocument ||
+                    (f.contentWindow && f.contentWindow.document));
+                } catch (x) { /* 跨域或已销毁 */ }
+              }, true);
+            }
+            install(fw, fd);
+          } catch (x) { /* 跨域或已销毁 */ }
+        })(frames[i]);
+      }
+    }
+
+    function boot() {
+      var html = doc.documentElement;
+      if (html) {
+        var cur = html.style.fontFamily || '';
+        if (cur.indexOf('system-ui') !== 0) {
+          html.style.setProperty('font-family', SYSTEM_STACK, 'important');
+        }
+        sweep(html, false);
+      }
+      installFrames();
+      setTimeout(function () { deepSweep('400ms'); installFrames(); }, 400);
+      setTimeout(function () { deepSweep('1.5s'); installFrames(); }, 1500);
+      for (var k = 1; k <= 5; k++) {
+        (function (t) {
+          setTimeout(function () { deepSweep(t); installFrames(); }, t);
+        })(1500 + k * 1600);
+      }
+      // Vue 路由切换/列表重排会覆盖 inline style；已修元素只做一次字符串比较，很便宜。
+      var fast = setInterval(function () { deepSweep('tick'); installFrames(); }, 2000);
+      setTimeout(function () {
+        clearInterval(fast);
+        setInterval(function () { deepSweep('slow'); installFrames(); }, 10000);
+      }, 60000);
+      console.log('[font] system-ui first, ' + hits + ' inline stack(s) fixed');
+    }
+
+    var pending = 0;
+    try {
+      new win.MutationObserver(function (muts) {
+        for (var i = 0; i < muts.length; i++) {
+          var m = muts[i];
+          if (m.type === 'attributes') { fixInline(m.target); fixGlyphs(m.target); continue; }
+          for (var j = 0; j < m.addedNodes.length; j++) sweep(m.addedNodes[j], true);
+        }
+        installFrames();
+        if (pending) return;
+        pending = setTimeout(function () {
+          pending = 0;
+          if (doc.documentElement) sweep(doc.documentElement, true);
+          installFrames();
+        }, 500);
+      }).observe(doc.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['style']
+      });
+    } catch (e) { /* 观察失败只影响后插入的节点，首屏仍然修好 */ }
+
+    if (doc.readyState === 'loading') {
+      doc.addEventListener('DOMContentLoaded', boot);
+    } else {
+      boot();
+    }
   }
+
+  install(window, document);
 })();
