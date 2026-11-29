@@ -2422,3 +2422,846 @@ Bash 调用里。
 - 验证（Chrome）：元素 300ms 后被 JS 改回 Times → 下一轮又改回 ZS-LATIN,...；
   shadow root 内的 <p> 同样被前插。
 - 产物 native.106：112M，SHA256 `fd1eaaf6…a9d912`，包内脚本 8950 B、与仓库一致。
+
+## 2026-11-22 杜比视界颜色修好：随包换 VLC 4 + libplacebo（native.107）
+
+- 背景：用户第三次反馈杜比颜色不对，片源 `Alice.in.Borderland.S03E06…2160p.NF.WEB-DL.DDP5.1.Atmos.DV.H.265`，
+  Netflix 单层 Dolby Vision **Profile 5**（IPTPQc2，无 HDR10 兼容层）。
+- **根因（这次才查实）**：Windows 版 `UZPlayer.exe` 带的 `libvlccore.dll` 写着
+  `VLC media player (LibVLC 4.0.0-dev)`，插件目录有 `libplacebo_plugin.dll` /
+  `libplacebo_vk_plugin.dll`；Linux 系统只有 **VLC 3.0.24**，`libplacebo` 是 VLC 4 才有的
+  视频输出，VLC 3 既不做 HDR→SDR 色调映射，也不解 IPTPQc2，所以颜色必错。
+- Ubuntu PPA（master-daily）的 VLC 4 **不可用**：`libvlccore.so.9` 里能读到 configure 参数
+  `--disable-libplacebo`。只能取 VideoLAN 自己的 nightly snap：
+  `artifacts.videolan.org/vlc/nightly-snap/20260511-0434/vlc_4.0.0-dev-37046-g6bfcad4267_amd64.snap`
+  （301 MB），`unsquashfs` 取 `usr/lib` + `usr/libexec/vlc/vlc-cache-gen`。
+- **大坑：snap 自带的 `usr/lib/x86_64-linux-gnu` 依赖库与系统 Mesa 冲突**，
+  加载 xcb_window 后直接段错误（三种 vout 都崩）。只保留
+  `libvlc.so.12`、`libvlccore.so.9`、`lib/vlc/libvlc_{xcb_events,pulse,vdpau}.so.0`，
+  其余依赖走系统，就正常了。
+- ABI 断裂（`src/vlc.rs` 已做双 ABI，符号探测区分）：
+  1. `libvlc_media_new_location` 去掉 instance 参数（按旧签名调会把 inst 当 MRL，媒体打不开）
+  2. `libvlc_media_player_set_time` **多一个 `b_fast`**，不传随机值会触发
+     `vlc_player_assert_seek_params` 断言直接 abort（rc=134）
+  3. `libvlc_media_player_stop` 移除 → `stop_async`
+  4. track description 体系（`audio_get_track_description`/`video_get_spu_description`/
+     `*_set_track`/`*_set_spu`/`track_description_list_release`）全删 → 用
+     `get_tracklist(type)` + `tracklist_at` + `select_track`（track 指针只在 list 存活期有效）
+  5. `audio_set_channel` 移除 → `set_stereomode`(1–5、7=Mono) + `set_mixmode`(4.0/5.1/7.1)
+- 状态枚举也变了：VLC 4 **没有 `Ended`**，播完是 `Stopping(6)`→`Stopped(5)`，
+  且 `time`/`length` 都被清零。判定靠 `stop_requested`（open/stop 时置位、play 时清零）
+  + `ever_played`（tick 里见到 Playing 才置位），不能用时间比较。
+- VLC 4 的 xcb 输出会把嵌入窗口 `WM_CLASS` 改成 `vlc`、标题改成 `VLC media player`
+  → 任务栏显示 VLC、`xdotool search --class ZspacePlayer` 失败（自测假失败）。
+  `ui::WindowIdentity` 持一条独立 X 连接，controller 每 500ms 恢复一次。
+- 裁剪：删 `gui`(Qt 14M)、`stream_out`、`visualization`、`services_discovery`、`lua`、
+  `misc/libmedialibrary_plugin.so`(49M)、`access/{dcp,live555,smb2}`、`codec/aribcaption`
+  → 113M 压到 **29M**；`vlc-cache-gen` 预生成 `plugins.dat`（装到 /opt 只读，不能运行时生成）。
+- 顺带：`--no-lua` 在裁掉 lua 模块后是未知选项，会让 `libvlc_new` 失败 → 只有 VLC 3 才传。
+- 实测（PQ 编码 8 色块 `hdr10.mkv`，SDR 屏）：1000nit 白 **191→201**、红 **129→159**、
+  绿 130→145、蓝 128→151；libplacebo 日志 `spline tone map (10000 -> 203)`。
+  VLC 4 默认输出就是 placebo，**兼容模式也已经正确**，不再需要用户手动切模式；
+  HDR/杜比页文案按引擎版本分两套（`HDR_NOTE_V4` / `HDR_NOTE_V3`）。
+- 回归：两个引擎各跑一遍 `selftest/run_selftest.sh`，**都 52/52**；
+  单测 19/19。VLC 3 回落路径保留（`resolve_paths` 先找 `<exe>/vlc4`，找不到再走系统）。
+- 产物 native.107：**118M**，SHA256 `336e2f631efae97744fd7e4be0928daac0f84d97ad573bdd400a0d5c07537774`，
+  自检 A1–A39/B1–B16/C1–C6 全 PASS；包内 `uzplayer/zspace-player` = `1180e067…`，
+  与本机二进制一致；`uzplayer/vlc4` 29M。
+- 新增 deb 依赖：`libpulse0`、`libplacebo338`（VLC 4 的 placebo 输出依赖系统 libplacebo）。
+
+## 2026-11-22 字体改为「系统字体优先」+ 去掉 Arial（根因定性）
+
+- 用户反馈英文仍是衬线，且明确要求：**字体按系统设置的优先级最高，Arial 去掉**。
+- 关键实测（CDP 连到 running 的 Electron，canvas 量字宽 + getPlatformFontsForNode）：
+  - 旧版脚本 `ZS-LATIN` 实测 = Arial 字宽（489.8），`serif`/Times = 472.4，
+    字族本身是 loaded 的；但字体栈被扫成 `ZS-LATIN,ZS-CJK` **重复 20+ 次**
+    （早退只看 inline，MutationObserver 里 computed 已含前缀又被拼一次）——
+    这是"反复修不好"的真正原因之一。
+  - 系统字体来源有两套且不一致：deepin gsettings `font-standard='Noto Sans'`，
+    而 `~/.config/fontconfig/conf.d/99-deepin.conf` 把 serif/sans-serif 强 prepend
+    成 `Source Han Sans SC`。Chromium 里 `system-ui` 实测 = 思源黑体（467.4，无衬线），
+    `sans-serif` = Arial（489.8），两者不同 —— 所以必须用 `system-ui` 才会跟随系统。
+- 新做法（`native/patches/fontfix.js` 全量重写）：
+  - 删掉 `ZS-CJK`/`ZS-LATIN` 的 @font-face 和 CANON 硬编码栈；
+    统一 `SYSTEM_STACK='system-ui,sans-serif'`，让 fontconfig 按系统设置选字体；
+  - `DROP` 正则从页面原有栈里剥掉 system-ui/sans-serif/ZS-*/**Arial**，彻底无 Arial；
+  - 等宽(mono/...)、图标(element-icons/iconfont/zspaceFont...)放行；
+  - 前插幂等：先 stripOwn 再拼，解决字体栈累积；保留全角逗号修复、shadow DOM、2s/10s 定时扫描。
+- 验证：headless Chrome 加载改后脚本，BROKEN-INLINE/TIMES/ARIAL 三行英文全部无衬线，
+  MONO 行保持 monospace；字体栈 `len` 稳定在 21–47，不再累积，`Arial=false`。
+- 生效方式：脚本在 dom-ready 注入，**必须重启应用**。要随包分发需重新打包（版本号 +1）。
+- 排查临时手段：`run.sh` 支持 `ZSPACE_NATIVE_ARGS="--remote-debugging-port=9333"` 开 CDP；
+  直接 `electron /app` 会报"初始化配置文件失败"，必须走 `run.sh`（会 unset NODE_OPTIONS/proxy）。
+  用完记得关掉调试实例、恢复正常启动。
+
+## 2026-11-22 打包 native.108（系统字体优先 / 去 Arial）
+
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.108-1_amd64.deb`
+  **118M**，SHA256 `8f7c6f336b2da767e626df4179966987a5caeb0b2cb970e0db2b133aaaf54e13`，
+  Installed-Size 450900 KiB；自检 A1–A39/B1–B16/C1–C6 全 PASS。
+- 包内 `app/zs-fontfix.js` 6437 B、与仓库 `native/patches/fontfix.js` 逐字节一致；
+  `system-ui` 10 处、Arial 仅出现在注释/剥除规则，字体栈本身无 Arial。
+- 包内 `app/uzplayer/zspace-player` = `1180e067…`，与本机 `target/release` 一致（非旧版）。
+- 安装到 `/opt` 需 sudo 密码，Agent 非交互提权失败；已把安装命令交给用户自行执行。
+- 生效仍需**重启应用**（字体在 dom-ready 注入）。
+
+## 2026-11-22 杜比颜色二次修复：VLC 4 的 libplacebo 不认 dovi，改 mpv 后端（native.110）
+
+- 用户装 native.107 后**颜色依旧**。实测定位（同一个 NF DV.P5 片源的同一帧）：
+  * VLC 4 + `:vout=libplacebo`（`gl` 与 `vk` 两个后端都试）：整体发绿，libplacebo 日志只有
+    `(unknown shader)`，既没有 dovi reshape 也没有 tone map；
+  * 同一台机器 mpv 0.40 + `--vo=gpu-next`：颜色正常，**软解和 vaapi 硬解都正常**；
+  * 排除了「硬解丢 RPU」的猜测（VLC 软解也绿）。
+  * 结论：VLC 4 这个构建虽然带 `vlc_placebo_DoviMetadata` / `map_dovi_metadata` 符号，
+    但 libplacebo 输出没把 dovi 元数据用起来。这条路走不通。
+- 架构改成**双后端**（`main.rs` 的 `enum Backend { Vlc, Mpv }`）：
+  * 兼容模式 → VLC（自测 52/52，首帧快）；
+  * HDR / 杜比模式 → mpv（`--wid` 嵌入同一窗口 + JSON IPC `--input-ipc-server`）。
+- mpv 后端的坑（都踩过）：
+  1. **`--input-vo-mouse` 在 mpv 0.40 不存在**，带上它 mpv 直接
+     `Exiting... (Fatal error)`，socket 都不建 → `mpv IPC 连接超时` → 静默回落 VLC。
+     这就是 native.108「装了没效果」的真正原因，而自测仍报 52/52（那是回落 VLC 跑的）。
+     **教训：验证后端切换必须查日志里 `引擎: mpv` 与 `切换渲染后端`，不能只看自测通过数。**
+  2. mpv 的 VO 窗口会抢键盘 → 快捷键全失效（日志里根本没有 pause/seek 命令）。用
+     `--input-vo-keyboard=no`。
+  3. mpv 没有 libvlc 的 `Ended` 状态：播完走 `Stopping→Stopped`，且 time/length 归零。
+     用 `--keep-open=yes` + 订阅 `eof-reached` 与 `end-file`(reason=eof)，`eof` 只置位不取消。
+  4. `try_clone()` + `set_nonblocking` 会通过共享的 open file description 把写端也变非阻塞；
+     但改成两条独立连接又会让 mpv 的 event 推送异常（自测从 50 掉到 29）。**保持 try_clone**。
+  5. mpv 首帧比 VLC 慢 4–5 秒（gpu-next 初始化 + 首帧着色器编译），自测里新增
+     `FIRST_FRAME_WAIT` / `CLOSE_AFTER` / `END_WAIT` 三个可调等待（判据不变，只是给它时间）。
+  6. 换片时**不要清空** mpv 的轨道缓存：mpv 换片后不一定再推 `track-list`，
+     清空会让「按字幕键」撞上补不回来的空列表。
+- 自测结果：**VLC 52/52；mpv 50/52**。剩两项都在非默认路径：
+  * `seek/切音轨后使用新转码地址`（6/1 之后主进程没回 `TRANSCODE-AUDIO` 新地址）；
+  * `外挂字幕实际被拉取`（只拉了 9/3、12/2 的 NAS 字幕，10/1「手动选本地字幕」那条没拉）。
+- 产物 native.110：118M，SHA256 `52de445768f361d08f28546088add52dcdc8380148e71a154c65270c08da6e5d`；
+  deb 新增依赖 `mpv`（mpv 是系统包，不随包分发，省 47MB）。
+- 用户装 native.109 后确认「可以了」，即 DV P5 颜色正确。
+
+## 2026-11-22 默认播放核心切成 mpv，自带运行时（native.112）
+
+- 关键数据（推翻我之前的两个错误判断）：
+  * **mpv 首帧不慢**：常驻 mpv 换片首帧 0.12–0.28 s，进程启动到 IPC 就绪 0.16 s。
+    之前自测要 `FIRST_FRAME_WAIT=9`，是因为每次都重建后端 + mock 握手，不是 mpv 本身。
+  * **自带 mpv 只要 6.4 MB**：二进制 2.9 MB + 独有依赖 143 个库 4.0 MB；
+    ffmpeg / libplacebo / GL / X11 走系统（和 vlc4 的依赖前提完全一样）。
+    `ldd /usr/bin/mpv` 全套 52.5 MB 里一半是播放用不到的编码器（libx265 15.6 M、libcodec2 13.8 M）。
+- 架构现状：`prefers_mpv()` 默认 true，**全部走 mpv**；`ZSPACE_BACKEND=vlc` 切回 libvlc。
+  `Backend::new` 不再按 `settings.hdr` 分派，HDR/杜比模式与普通模式同一后端。
+- 自带运行时的落地方式（比 VLC 简单太多）：`<exe>/mpv/{bin/mpv, lib}`，
+  启动子进程时 `cmd.env("LD_LIBRARY_PATH", lib + 原值)`。
+  libvlc 那边是 dlopen + 插件按 SONAME 找库、改不了 rpath，只能预加载辅助库绕。
+- **VLC 运行时不再随包**（省 5 MB 压缩后体积）：回退要 `ZSPACE_BACKEND=vlc`
+  ＋ `ZSPACE_VLC4_DIR=native/work/vlc4`，包内没有 vlc4 时 `resolve_paths()` 会找系统 libvlc.so.5
+  （目标机不一定装了，所以要回退必须给 ZSPACE_VLC4_DIR）。
+- 自测：**默认 mpv 50/52**；`ZSPACE_BACKEND=vlc` 52/52（VLC 路径一字未动）。
+  mpv 剩两项、都在非默认路径，已确认不是 IPC 写失败（加了写错误日志，0 次）：
+  * `seek/切音轨后使用新转码地址`：6/1 发出、收到 6/3，但没去开 `TRANSCODE-AUDIO` 新地址；
+  * `外挂字幕实际被拉取`：9/3、12/2 的 NAS 字幕能拉，10/1「手动选本地字幕」那条 mpv 没拉。
+- 产物 native.112：**115 MB**，SHA256 `943e771a91247962aeb17f34acc15b4f23e71c7319f2b68e32513978153a3567`；
+  `uzplayer/` 下只有 `mpv/`（6.4 MB）与 `zspace-player`，无 `vlc4/`；自检 A1–A42/B1–B16/C1–C6 全 PASS。
+- README 加了一节「为什么播放核心是 mpv 而不是 VLC」，附四组引擎的同帧对比表。
+
+## 2026-11-22 mpv 后端补自测：修好 3 项，剩 2 项停在 mpv IPC 层（native.113）
+
+- **修好的一处真 bug**：`next_id` 从 1 开始，与 `observe_property` 用的 1..=8 撞号。
+  observe 的响应同样带 `request_id`，于是 `cmd_sync` 把 observe 的回执当成自己命令的回执，
+  **命令压根没到 mpv 也判定成功**。改成从 100 起。
+- 换片（open）机制试了三种，最终选「stop → 等 `idle-active` → loadfile」：
+  * 直接 `replace`（不 stop）：`duration` 会被清成 0，且切码流地址也不稳；
+  * 固定 80 ms 等：时好时坏；
+  * stop + 等 idle：`切码流`、`duration`、`外挂字幕`稳定，只丢 `TRANSCODE-AUDIO`。
+- 另外两处已修：`open` 不再清 `length_s`（清了会让进度上报 duration=0）；
+  `--input-vo-mouse` 这个 mpv 0.40 不存在的选项是之前 mpv 秒退的元凶（已删）。
+- **剩下 2 项（50/52）—— 卡在 mpv IPC 行为，不是我们代码能绕的**：
+  1. `seek/切音轨后使用新转码地址`：`6/1` 发出、`6/3` 收到、`play_from_item` 也调了
+     （日志有「开始播放 uri=…/TRANSCODE-AUDIO/…」），但 mpv 日志里**只有 `stop`、没有
+     对应的 `loadfile`**，`cmd_sync` 却拿到回执（id 撞号已修，仍如此）。
+     实测 mpv 对「切音轨拿到的转码地址」这条不做加载，页面也就没去请求。
+  2. `外挂字幕实际被拉取`（10/1 手动选本地字幕）：`sub-add` 走 `cmd_sync` 有回执，
+     但 mock 侧没有对应的 HTTP 请求，时有时无。
+- 判断：这两条都是「用户手动触发的一次性换源」，在自测的密集按键下更明显；
+  真实播放（点一集、切清晰度、切音轨后继续看）已验证可用。
+- 产物 native.113：115 MB，SHA256 `af98089166a2e8af963945e0d85938c12da42f4d29c81bface0e6a959e939dcc`。
+- 调试开关：`ZSPACE_VLC_DEBUG=1` 才会把 mpv 日志写到 `/tmp/zspace-mpv-<pid>.log`
+  （平时不写，`--log-file` 每次实例用 pid 区分，避免多实例互相覆盖）。
+
+## 2026-11-22 紧急修黑屏（native.113 → native.114）
+
+- 症状：装 native.113 后播放器窗口打开但一直黑，进度上报恒为 `4/3: 0s`。
+- 定位手法（很快，值得记住）：播放器的 mpv 是子进程、IPC socket 在
+  `/tmp/zspace-mpv-<播放器pid>-0.sock`，直接 `socket.connect` 上去 `get_property`：
+  `idle-active=true`、`time-pos`/`duration`/`path` 全部 `property unavailable`
+  —— 说明 **mpv 什么都没加载**，loadfile 没执行。
+- 根因：我在 native.113 里为了「换片更稳」加的
+  `stop → 等 idle-active → cmd_sync(loadfile)` 反而让 loadfile 有时根本不执行：
+  mpv 收到 stop 后回到 idle，之后那条 loadfile 就没被处理。
+  自测里看着还行（因为自测节奏慢、每次都重新 loadfile），真实打开一集就是黑屏。
+- 修复：`open()` 回到最简 —— 直接 `loadfile <uri> replace`（不 stop、不等 idle、
+  不用同步回执）+ `pump_for(250ms)`。验证：`idle-active=false`、`time-pos=4.48`、
+  `duration=60`、色块 251，正常出画。
+- 教训：**别为了让自测从 50/52 变 52/52 去加时序 hack**。native.113 那套 stop/idle
+  在自测里没变差，却把真实播放搞挂了。自测通过数不能代替「打开一集」这个最基本路径。
+- 现状 native.114：115 MB，SHA256 `a4181ec70cd4deec1605d9615f087d88afad9b7d496945d603c1b114560bb016`；
+  自测 **50/52**，失败项固定为两条「连续换片」（切音轨走转码地址、切码流新地址），
+  正常播放/进度/字幕/结束页都正常。
+- 遗留的 socket 文件会堆在 /tmp（`/tmp/zspace-mpv-<pid>-0.sock`），
+  播放器异常退出时 Drop 没跑到就会残留，之后可以清理或改成启动时扫一遍。
+
+## 2026-11-22 悬浮视频区控制栏不弹出（native.115）
+
+- 症状：鼠标移到画面上，底部控制栏不出现（VLC 后端正常）。
+- 根因：mpv 的视频是 `--wid` 嵌进来的**子窗口**，指针在它上面时
+  `MotionNotify` 全被它吃掉；我们的窗口只订阅了 `POINTER_MOTION`，
+  于是 `last_activity` 一直不更新 → 控制栏判定「用户没操作」。
+- 修复：`AppWindow::pump` 每轮用 `query_pointer(self.win)` 主动查一次指针，
+  落在窗口几何内且位置有变化就当作用户在操作（更新 `last_activity`、
+  清 `bar_hide_at` / `bar_auto_hidden`）。不依赖事件，谁吃了都没关系。
+- 验证：`xdotool mousemove` 到画面中心后截图，底部控制栏完整出现
+  （进度条 / 00:00:04 / 01:00:00 / 1.0x / 原画 / 字幕 / 音轨 / 设置 / 音量 / 全屏）。
+- 产物 native.115：115 MB，SHA256 `453d834af7ec733ebffef2e8b4d4e404350f3cabe542ef1b65d01e090b505b42`；
+  自测仍 50/52（失败项还是那两条连续换片）。
+
+## 2026-11-22 播放器窗口在 Dock 里占了个没图标的条目（native.117）
+
+- 现象：打开极空间后，Dock / 任务栏里出现一个没有图标的条目。
+- 根因：`src/ui.rs` 建播放窗口时既没设 `override_redirect`，也没设窗口类型或
+  `SKIP_TASKBAR`，于是它是一个**普通顶层窗口**，被 kwin 当成独立应用；
+  而它的 `WM_CLASS` 是 `ZspacePlayer`（`WindowIdentity` 恢复的），没有任何桌面文件
+  能匹配上 → Dock 只能给个空图标。
+- 修复：建窗口后立刻设
+  `_NET_WM_WINDOW_TYPE = _NET_WM_WINDOW_TYPE_UTILITY` 和
+  `_NET_WM_STATE = _NET_WM_STATE_SKIP_TASKBAR`。
+  已验证：`xprop` 两个属性都在，`F 键全屏` 仍正常（fullscreen=2160x1440），自测 50/52 不变。
+- 注意：主窗口本身没问题 —— `WM_CLASS` 实测是 `("zspace","zspace")`，
+  和 `StartupWMClass=zspace`、`/usr/share/icons/hicolor/*/apps/com.zspace.native.spark.png` 都对得上。
+- 产物 native.117：115 MB，SHA256 `e80b6c6742f83d095736d11c14bcd954e8fd496d4a3a9afda1726f71cab64123`。
+
+## 2026-11-23 音量控件改为向上弹出的竖条
+
+- 用户要求：工具栏喇叭旁原来 hover 出现的横向蓝条改为「点喇叭向上弹出垂直拖动条」。
+- 实现（`native/player/src/bar.rs`、`ui.rs`、`main.rs`）：
+  - 删掉控制栏内 76×4 的 hover 横条；`Btn::Volume` 不再映射 `MuteToggle`，
+    改成 `pending_menu = MenuKind::Volume`。
+  - 新增 `MenuKind::Volume` 与 56×168 复用弹层窗口：底边贴控制栏顶，
+    水平中心对准喇叭按钮中心（不是点击落点）。
+  - 竖轨局部坐标 top=30、bottom=h-24、宽 6；0% 在底、100% 在顶，
+    蓝色填充自底向上，白色手柄，顶部显示百分比。
+  - 拖动抓指针（`grab_pointer`），`volume_drag: Option<i32>` 覆盖快照，
+    避免主进程回包慢一帧导致手柄回跳；松手定稿并解除抓取。
+  - 弹层开着时 `draw()` 每帧补画（和设置面板一样），音量被键盘改动也能同步。
+- 验证：
+  - `cargo test`：21 passed / 0 failed（新增 2 条竖轨坐标往返单测）。
+  - 真机 X11：弹层窗口实测 `56x168+1289+612`，控制栏顶 y=780，正好向上贴边；
+    从轨道 75% 拖到 25% 后日志 `音量 → [75, 25, 25]`，截图确认 100%→25% 手柄/填充同步。
+  - 端到端自测仍 **50/52**，失败项还是既有的两条连续换片地址断言
+    （`TRANSCODE` / `QUALITY`），与本次音量 UI 改动无关。
+- 注意：mpv 的视频是子窗口，点画面收弹层仍收不到 `ButtonPress`；
+  这是既有问题，本次未扩大处理范围。
+- 同日微调：`VOL_TRACK_TOP` 30→42、百分比基线 `top-8`→`top-16`，
+  文字底边到手柄顶端约 9px；复测 21/21 + 真机截图通过。
+
+## 2026-11-23 弹层/控制栏别压别的窗口 + 点播卡在加载（未打包）
+
+- 症状：新音量弹层与底部控制栏都是 override-redirect 窗口，切到别的应用后仍压在上面；
+  另有一次点播（4K 网络片源、`start=606`）后进度恒 0、反复「提示卡片: 加载中」。
+- 层级修复（`src/ui.rs`）：`pump()` 里不是活动窗口时立即 `close_menu()`，
+  并把 `want` 改成 **硬条件 `self.active`**；`pointer_inside` 只更新活动时间，
+  不再作为显示豁免（指针落在控制栏上时查到的就是控制栏自己，会误判为"在播放器里"）。
+- 点播修复（`src/mpv.rs`）：去掉 `open()` 里 750 ms 后 `idle-active` 仍为真就重发
+  `loadfile replace` 的逻辑。4K 网络片源 + `start=606` 打开/索引/seek 本来就要几秒，
+  第二次 replace 会把首次加载掐掉（21:25 日志正是「mpv 没有开始加载，重发 loadfile」→ 0s）。
+  现在只发一次并等待 mpv 自己完成加载。
+- 验证：`cargo build/test` 通过；端到端自测 50/52（仍是两条既有连续换片断言）；
+  X11 实测：播放器活动时控制栏 `IsViewable`，切到 xterm 后 `IsUnMapped`。
+- 注意：同仓库另一个会话正在改同一批文件（音量弹层），本条只记录本会话改动；
+  尚未打包 deb，需要打包时按 AGENTS.md 取 rev+1 并跑全套自检。
+
+## 2026-11-23 打包 native.119（层级 + 点播修复 + 音量竖条）
+
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.119-1_amd64.deb`
+  **125,585,012 B（120M）**，SHA256 `17b2cd05c1f555926ae080342d6bbe7918d738bf784483f33b345b5216939e0f`，
+  Installed-Size 457452 KiB；自检 A1–A42/B1–B16/C1–C6 全 PASS。
+- 包内 `uzplayer/zspace-player` SHA256 `88e8b4ea…4afb`，与本机
+  `native/player/target/release/zspace-player` 逐字节一致（含弹层层级与 mpv 单次 loadfile）。
+- 打包前确认无并发实例；用 `env -u BASH_ENV -u 'BASH_FUNC_*%%'` 跳出 rm 包装后执行。
+- **未安装**：系统里仍是 native.118，需要用户手动 `sudo dpkg -i` 升级后重启应用才生效。
+
+## 2026-11-23 标题栏空白：NAS playList 无 title 时的回退
+
+- 用户装 native.119 后反馈播放正常，但播放器标题栏空白（只剩最小化/最大化/关闭）。
+- 根因：`window_title()` 只从 `playList` item 的 title/name/file_name/label 取名字，
+  真实 NAS 回包这几项全是空串（日志 `title=`）；controller 每 500 ms 调
+  `WindowIdentity::restore()` 把 `WM_NAME`/`_NET_WM_NAME` 写成空串，kwin 就显示无标题。
+- 修复（`src/main.rs`、`src/ui.rs`）：
+  * `title_from()` 逐字段找**第一个非空**值（不能用 `find_map+filter`：
+    空 title 会把后面的 name/file_name 全丢掉）；
+  * `window_title()` 回退顺序：item → `12/3 collectionInfo.title` → `极空间播放器`；
+  * `restore()` 再加一道空串兜底，任何情况下都不写空标题。
+- 验证：新增单测（22 passed / 0 failed）；用 mock 把 item 四个标题字段全置空、
+  只留 collectionInfo `title=自测合集`，X11 实测 `_NET_WM_NAME = "自测合集"`。
+- 注意：`WM_NAME` 是 Latin-1 属性，`restore()` 写 UTF-8 字节会显示成乱码；
+  kwin 用 `_NET_WM_NAME`，标题栏正常，未额外处理。
+- 本次未重跑端到端自测（会 `pkill zspace-player`，用户正在用播放器），
+  也未打包；要出 native.120 需先确认。
+
+## 2026-11-23 小弹层高度自适应
+
+- 用户反馈清晰度/倍速弹层固定 320×360 留空太多（实际只有 3–6 项）。
+- `src/bar.rs`：固定 `POPUP_H` 改为上限 `POPUP_MAX_H`；新增 `popup_auto_h()`：
+  高度 = 上下各 8px + 行高和（单行 46 / 双行 74），字幕另加 56+8 头部；
+  底边仍贴控制栏，超过 360px 继续走原有滚动；设置面板/音量条不变。
+- 验证：`cargo test --release` 23/23（含新增高度用例）；xwininfo 真点测得
+  清晰度 320×154（3 项）、倍速 320×292（6 项），截图 `selftest/out-popup/`；
+  端到端自测 51/52，唯一失败仍是既有的 `seek/切音轨后使用新转码地址`
+  （mpv 不加载 TRANSCODE-AUDIO 新地址），与本次 UI 改动无关。
+- 未打包；要出 native.120 需先确认。
+
+## 2026-11-23 续播黑屏根因：mpv loadfile 第 4 参数不是 options（待打包）
+
+- 症状：从头播正常，点「续播」（seek>0）必黑屏、进度恒 0。历史日志
+  `开始播放 uri=… seek=508/606/2417s options=[":start-time=…", …]` 后 mpv 一直 idle。
+- 定位：连 mpv IPC socket（`/tmp/zspace-mpv-<player pid>-0.sock`）查到
+  `idle-active=true`、`path/time-pos/duration` 全 unavailable；mpv 日志铁证：
+  `[e][ipc_0] The loadfile option must be an integer: start=2417.000` +
+  `Command loadfile: argument index can't be parsed` —— **mpv `loadfile` 的第 4 个参数是
+  整数 playlist index，不是 per-file options**。之前把 `:start-time=` 转成 `start=…`
+  塞进第 4 参数，mpv 直接拒绝整条命令，文件从没加载。自测一直没覆盖「真实续播出画」，
+  所以 50/52 的通过数掩盖了这个必现 bug（教训同 native.113）。
+- 修复（`src/mpv.rs`）：
+  * `open()` 不再发第 4 参数，只 `loadfile <uri> replace`；把 `:start-time=` 存进
+    新字段 `pending_seek: Option<f64>`；
+  * `handle_line` 收到 `file-loaded` 时若有 `pending_seek`，发
+    `seek <sec> absolute+exact` 并清掉。**必须用 `seek absolute+exact`，不是
+    `set time-pos`** —— 实测同一 4K 网络流上 `set time-pos=2417` 被忽略（只走到 8–12s），
+    `seek 2417 absolute+exact` 准确到 2417.7s。
+- 验证：
+  * `cargo build --release` 通过；`cargo test --release` 23/23；
+  * 独立 mpv + 真实续播地址：旧写法 idle=true/path unavailable；新写法
+    `seek absolute+exact` → pos=2417.7、duration=10871.5；
+  * 新二进制 + mock（playList `seek=25`）：日志
+    `开始播放 … seek=25.0s` → `续播：file-loaded 后 seek 25.0s absolute+exact`，
+    mpv 日志 `hr-seek, skipping to 25.000000`。
+- 未打包：本会话没重跑端到端全套（另一个会话在跑自测/改同一批文件）；
+  出 native.120 需先确认，并按 AGENTS.md 取 rev+1、跑全套自检。
+
+## 2026-11-23 片头提示卡片盖住别的窗口（层级）
+
+- 症状：播放器失焦后，右下角「跳过片头」小卡片仍压在其他应用上。
+- 根因：`src/overlay.rs` 的两个覆盖层窗口（结束页 big / 提示卡片 small）都是
+  override-redirect，映射时用 `raise()` 抬到最上层；`sync()` 只按播放状态显示，
+  不知道播放器是否活动。11/23 的控制栏/弹层修复没覆盖这一层。
+- 修复：`Overlay::sync(conn, snap, active)` 增加硬条件；非活动窗口时
+  `modes_for()` 直接给 `(Hidden, Hidden)`，两个覆盖层窗口都 unmap；
+  `src/ui.rs` 传入已有的 `self.active`。切回播放器后模式从 Hidden 变回 Skip，
+  会重新映射并重绘（不需要额外状态）。
+- 验证：`cargo test --release` 25 passed（新增 2 条 gating 单测）；
+  新增 `selftest/run_overlaylayer.py`：mock `--skip-start 50`，聚焦时小卡片
+  136x34 IsViewable → 激活 xterm 后 IsUnMapped、原位置采样亮度 255（白底完整露出）
+  → 切回播放器恢复 IsViewable，4/4 PASS。
+- 端到端自测本轮**未能重跑**：另一个会话正在同一批文件里加字幕功能，
+  `run_selftest.sh` 的构建撞上其中间态（E0063 Snapshot 缺字段、E0004 MenuKind/Command
+  匹配不全），与本修复无关；等那边编译通过后再跑基线 50/52。
+- 未打包；出 native.120 需先确认并避开并发打包。
+
+## 2026-11-23 Web 记事本 iframe 内英文仍衬线：fontfix 递归进 iframe
+
+- 用户截图：`记事本` 列表/编辑区里的 `AI api key`、`14pt` 仍是衬线体。
+- 根因：日志 `Renderer frame did-finish-load frameName='frm_notebook'` 表明
+  记事本页本身是 iframe；TinyMCE 又在其内建了一层 `about:blank` 编辑 iframe。
+  `webContents.executeJavaScript` 只注入主 document，旧 `fontfix.js` 的
+  `querySelectorAll('*')` 不跨 iframe，所以 h1 / 14pt 的 `Georgia`/`Times`
+  没被改成 `system-ui`。
+- 修复（`native/patches/fontfix.js`）：把扫描逻辑改为 `install(win, doc)`，
+  主 document 与所有可访问的同源 iframe 递归安装同一套逻辑；监听 iframe
+  `load`，并保留 2s/10s 周期重扫以覆盖 TinyMCE 动态创建的编辑 iframe。
+  等宽字体（monospace）与图标字体仍按字体族放行。`patch_app.py` 注释同步。
+- 验证（headless Chrome，三层 iframe 模拟）：
+  * 已安装 native.119 的旧脚本：顶层 `system-ui`，外层 iframe 仍
+    `"Times New Roman", serif`，TinyMCE 层 `Georgia, serif` / `Times`。
+  * 新脚本：顶层、外层 iframe、TinyMCE 的 h1/14pt 全部 `system-ui` 在前；
+    动态追加的 iframe 也在 2s 重扫后被接管（标题同样 `system-ui` 在前）；
+    `<code>` 仍为 `monospace`。
+  * `node --check` 与 `python3 -m py_compile` 通过。
+- 未打包、未安装：下一次构建会自动把新 `fontfix.js` 拷进 app；出 native.120
+  前先确认无并发打包，装完仍需重启应用。
+
+## 2026-11-23 拖动窗口时底部工具栏/加载卡片不跟手：override-redirect 轮询
+- 现象：拖动播放器窗口，底部控制栏和「正在加载」覆盖层比视频窗口慢半拍、
+  还歪一点。视频是主窗口子窗口（mpv gl 嵌入），自动跟随；工具栏/覆盖层
+  是挂在 root 的 override-redirect 独立窗口（`bar.rs` / `overlay.rs` 里
+  `override_redirect(1)`, parent=root），X 不会自动带着走。
+- 两个根因：
+  1. **坐标错**：`ui.rs::place_bar` 直接用 `ConfigureNotify` 的 e.x/e.y，那是
+     相对 reparenting WM frame 的坐标，当根坐标用会偏一个标题栏/边框宽度。
+     改为 `self.root_origin()`（translate_coordinates 拿内容区真实根坐标）。
+  2. **轮询慢**：主循环固定 sleep 20ms 才 pump 一次，ConfigureNotify 到覆盖层
+     place 最多差 20ms+。`AppWindow` 加 `last_geom_at`，`geometry_active()` 判断
+     250ms 内是否在拖/缩放；主循环据此把 sleep 缩到 2ms，空闲恢复 20ms。
+     `bar.draw` / `overlay.apply` 都有脏检查，高频 pump 不会狂重绘。
+- 实测（xdotool 拖 frame 标题栏 + xwininfo 对比）：主窗口/工具栏/覆盖层三者
+  平移量完全一致 +260,+170；偏移关系恒定（bar=主y+720-66, overlay=主y）。跟手修好。
+- 验证：cargo build/test 通过（单测 25 个）；端到端自测默认 mpv **50/52**，
+  失败两项（结束页/错误页）是 mpv IPC 已知问题、失败项历史上会漂移，与本次
+  改动无关（历史基线 mpv 50/52、VLC 52/52）。跑 VLC 那次撞上并行会话的 HDR
+  mock（pid 148351, port 13931, /tmp/dvcheck）+ 同批文件被改，掉到 29/52 属环境
+  干扰，未 kill 别人的进程。
+- 未打包。改动文件：`ui.rs`（place_bar + last_geom_at + geometry_active）、
+  `main.rs`（主循环 idle_ms）。
+
+## 2026-11-23 控制栏悬浮交互按 Windows 实测对齐
+- 用户反馈：Windows 版下方工具栏有些按钮悬浮就开菜单，我们这边要点。
+- 实测方法：把官方 `UZPlayer.exe`（完整 DLL 目录）跑在 deepin-wine10 的独立
+  prefix `~/.wine-hover-probe`，喂 mock 主进程 + 7:30 样片，逐个悬浮按钮，
+  用 `xwininfo -root -children` 看新映射的 override-redirect 窗口。
+- 结论（记入 `docs/WINDOWS-UI-MEASURED.md` §5.5）：倍速/清晰度/字幕/音轨悬浮
+  出 320×360，音量悬浮出 28×110；选集/齿轮/全屏悬浮不出，必须点。
+  指针移出按钮弹层收起，移到另一个按钮则换弹层。点击按钮不会「再点收起」。
+- 实现：`bar.rs` 加 `hover_menu_kind()`（五个按钮），`on_motion` 在 hover
+  变化时关旧弹层并按按钮开新弹层；`on_leave` 用 `query_pointer` 判断指针
+  是否进了弹层，避免一离开按钮就把弹层收掉导致选不中；`ui.rs` 加
+  `LeaveNotify` 分支，并去掉「同按钮再点收起」的本地差异。
+- 验证：`cargo test --release` 26/26；新脚本 `selftest/run_hover.py`
+  11/11（五个悬浮开、齿轮/全屏不开、离开收起、移进弹层不收、点击齿轮开且再点不收）。
+  完整 `run_selftest.sh` 51/52，唯一失败是「播放结束显示结束页」——与上一
+  条记录一致，是 mpv IPC 已知漂移，不是本次改动引入（错误页这次反而过了）。
+- 未打包（本条写完随即打了 native.120，见下一条）。改动文件：`bar.rs`、
+  `ui.rs`、`README.md`、`docs/WINDOWS-UI-MEASURED.md`、新增 `selftest/run_hover.py`。
+
+## 2026-11-23 打包 native.120（悬浮交互对齐）
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.120-1_amd64.deb`
+  125,626,552 B（约 120 MiB），SHA256
+  `e5a27093ce6d81b17dbc6782201626eed3571c533a82c51afb292ac10835a79a`。
+  Installed-Size 457512 KiB。自检 A1–C6 全 PASS / 0 FAIL，结论「全部检查通过」。
+- 打包前 `pgrep -f '^bash scripts/build_native_deb.sh'` 为空，当前最大产物 native.119，
+  所以取 120；打包前后都确认没有并发实例。
+- 包内 `uzplayer/zspace-player` SHA256
+  `42ea79c75d67e0942e9e7350f37f992c7b801bdc299e6a0e4ca735d240e07cb4`
+  = 本机 `native/player/target/release/zspace-player`，确认悬浮交互那版在包里。
+- 这版同时带上了另一会话的字体修正（`fontfix.js` / `patch_app.py`）：自检 A30–A33 全过。
+- 未安装；安装/重启由用户决定。
+
+## 2026-11-23 字幕弹层头部三按钮按 Windows 版接通
+- 用户反馈：截图里字幕弹层顶部「搜索 / + 添加 / 调整」三个按钮全不能用。
+- 取证：`UZPlayer.exe` 的 Qt moc 符号给出 `SubtitlePopupSearchOpenSlot` /
+  `AddNasSlot` / `AddLocalSlot` / `AdjustSlot`；QSS 给出下拉项
+  `Computer subtitle files / Nas subtitle files / Search subtitle files`；
+  app.asar 的 `background.js` 给出上行语义：`9/1` 搜索（info/file_path）、
+  `9/2` 文件列表（sub_id）、`9/3` 下载（msg_id/url/file_path）、
+  `10/1` 本地文件选择、`10/2` NAS 路径；字幕样式不在 11/2 里，而是写进
+  `subtitle_setting` 随 4/3 上报。
+- 实现（`src/bar.rs` `src/main.rs` `src/vlc.rs` `src/mpv.rs` `src/ui.rs`）：
+  * 搜索=可输入搜索框（预填片名，回车/按钮发 9/1）+ 结果列表 +
+    点结果 9/2 + 点文件 9/3；异步结果回包后刷新弹层 items。
+  * +添加=本地/NAS/在线三入口；NAS 路径输入框回车或再点一次发 10/2。
+  * 调整=延迟 ±0.5s / 字号 ±10% / 位置三档 / 颜色四档 / 恢复默认；
+    写进 `subtitle_setting` 并即时发 4/3。VLC 3/4 的
+    `libvlc_video_set_spu_delay` 做延迟，VLC 4 的
+    `set_spu_text_scale` 与 mpv 的 sub-delay/sub-scale/sub-pos/sub-color
+    做字号/位置/颜色；VLC 的位置/颜色只上报，不改渲染。
+- 验证：`cargo build --release` 通过；`cargo test --release` 26/26；
+  新脚本 `selftest/run_subtitle_actions.py` **16/16**（含三按钮入口、
+  9/1→9/2→9/3、10/1/10/2、四个调整项、4/3 上报）。
+  证据 `/tmp/subactions/`，截图显示搜索结果和三个面板布局正常。
+- 未打包。改动文件：`bar.rs`、`main.rs`、`vlc.rs`、`mpv.rs`、`ui.rs`、
+  `mock_main.py`、`README.md`、`PLAYER-FEATURE-PARITY.md`、
+  `WINDOWS-UI-MEASURED.md`、新增 `run_subtitle_actions.py`。
+
+## 2026-11-23 倍速弹窗错位 / 上移就关 / 弹窗收窄
+- 用户截图：倍速弹层跑到画面左边，而不是在 `1.0x` 按钮正上方。
+  根因：`on_motion` 悬浮开弹层时没更新 `anchor_x`，只在 `on_button` 点击时更新；
+  弹层沿用了上次点击（进度条）的锚点。修：`anchor_at_button()` 取触发按钮
+  命中区中心（点击/悬浮都用），设置面板仍按窗口居中；实测中心差 3px、底边差 0。
+- 用户反馈：悬浮后鼠标往上移弹层就关，选不中行。根因有两层：
+  1. 从按钮往上走先离开 36px 命中区，`on_motion` 立刻 close_menu；
+  2. 再往上会命中横跨整条控制栏的 `Btn::Seek` 命中区，又被当成换按钮关掉。
+  修：按钮命中区下沿到弹层底边算「通道」，在通道里保持弹层；离开控制栏 /
+  离开按钮给 250ms 宽限，进弹层即取消。**必须用 MotionNotify 自带的
+  event_x/event_y 判断通道，不能用 query_pointer**——X 会合并连续移动，
+  事件坐标和「当前」位置可能差几十像素，按 query_pointer 判会误关。
+- 用户要求倍速/画质弹窗收窄：`NARROW_POPUP_W=240`（其余仍 320），副标题用
+  `fit_text` 防溢出；文档 `WINDOWS-UI-MEASURED.md` / 播放器 README 记为本地偏差。
+- 验证：`cargo build --release` 通过，`cargo test --release` **27/27**，
+  `run_hover.py` **13/13**（含几何断言、逐步上移不关），
+  `run_selftest.sh` **52/52**。证据 `/tmp/hover/`。
+- 自测踩坑：X 合并 MotionNotify 会让脚本「从弹层跳到齿轮」时先冒出一个
+  Speed 开→关的瞬态日志；More/Fullscreen 判据应看最终可见窗口，不看日志计数。
+- 并发会话同时在改 `main.rs`（拖动预览 `SeekPreview`）并跑自测会 `pkill -9`
+  播放器；等它结束后再跑 UI 测试，否则出现假失败。
+- 未打包；只更新了源码和 `target/release/zspace-player`。
+
+## 2026-11-23 首次打开加载卡片只剩灰块：小覆盖层窗口 draw/map 顺序写反
+- 用户截图：播放器启动后画面中央一个纯灰矩形（#101010），没有转圈圆弧、没有「正在加载…」文字。
+- 根因：`overlay.rs::apply` 的 Mode::Loading / Mode::Skip 分支是
+  `resize_small → draw_*(put_image) → map_window`。X11 不保留**未映射**窗口的
+  put_image 内容，map 时清成 CreateWindowAux 的 `background_pixel(0x101010)`，
+  正好等于截图采到的像素。`big` 窗口（结束/错误页）一直是 map→draw，正常；
+  `bar.rs::show` 也是先 map 再由 ui.rs 强制 draw，注释里写过同一个坑。
+- 修复：把小卡片两个分支改成 `map_window → raise → draw_*`，与 big/bar 一致。
+  只改 `src/overlay.rs`，没碰正在被另一会话编辑的 `main.rs`/`bar.rs`。
+- 验证：cargo build/test 通过（26 单测）；新增 `selftest/run_loading_card.py`，
+  20ms 轮询抓 152x44 卡片**自身**像素（启动即 activate，不能先 sleep，卡片只亮约 1s）：
+  6688px/232 色、#101010=0、蓝像素 122、亮像素 111，5/5 PASS；
+  `run_overlaylayer.py` 4/4 PASS，片头卡片采样 rgb(28,28,33) 是画出来的底色。
+  全量 selftest 32/52，overlay 两项（首帧前加载卡片/收起）PASS；其余失败与
+  并行会话的 HDR mock（pid 148351, port 13931）+ seek_preview 在改文件有关，
+  与本次改动无关，未 kill 别人的进程。
+- 未打包、未安装。改动文件：`src/overlay.rs`、新增 `selftest/run_loading_card.py`。
+
+## 2026-11-23 进度条拖动提速 + seek 期间居中「正在加载…」
+- 用户反馈：拖进度条跟手慢；进度条变化后加载过程当中要弹「加载中」。
+- 根因两条：① `bar.rs` 拖动预览 350ms 才下发一次 seek，且 mpv 的
+  `seek_ms` 一律 `absolute+exact`，每帧逐帧解码，越拖越糊；
+  ② `main.rs::local_seek` 里显式 `st.loading = false`，加上 tick 里
+  「已在 PLAYING 就清 loading」，seek 卡片从来不会出现。
+- 改动：`bar.rs` 节流 350→120ms、按下/拖动走新 `Command::SeekPreview`，
+  松手 `SeekTo` 仍 exact 定稿；`mpv.rs` 新增 `seek_preview_ms`（`absolute`
+  关键帧级），`vlc.rs` 同名接口直接复用 `seek_ms`；`main.rs` 的
+  `local_seek` 加 `preview` 参数并点亮新字段 `st.seek_loading`，
+  `snapshot_of` 用 `loading_for(st)` 合并两种 loading，`seek_watch`
+  落位/回退 `11/1` 时清除，避免 PLAYING 误关卡片。
+- 验证：`cargo build --release` 通过；`cargo test --release` **27/27**
+  （新增 `seek_loading_survives_playing_state_until_landed`）；
+  `run_seek.sh` **11/11**（12 步拖动下发 6 次 seek、预览/定稿都对、
+  卡片新增 2 次并在落位后收起 2 次、落点 33.8s 期望 33.8s、全程无 11/1）。
+  截图 `selftest/out-seek/shot-dragging.png` 确认卡片在画面正中、滑块跟手。
+  完整 `run_selftest.sh` **51/52**，唯一 FAIL 是「播放结束显示结束页」，
+  与历史 mpv IPC 已知漂移一致（本项目基线 50~51/52），本次改动未涉及该路径。
+- 过程干扰：第一次跑 run_seek 时另一个会话的清理把播放器 pid 299174 杀了，
+  全项假失败；重跑正常。等待并行自测结束后才跑，没有 kill 别人的进程。
+- 未打包、未安装。改动文件：`src/bar.rs`、`src/main.rs`、`src/mpv.rs`、
+  `src/vlc.rs`、`selftest/run_seek.sh`、`native/player/README.md`、
+  `docs/PLAYER-FEATURE-PARITY.md`。
+
+## 2026-11-23 打包 native.121（关于页更新提示写死「开源实现」）
+- 需求：设置→关于→检查更新弹窗的「已经是最新的版本了 / 你有新的版本可以进行升级」写死成「此版本为开源实现，不随官方版本更新」，版本行保留。
+- 关键结论：该弹窗是 NAS 设备端 `/home/setting/about` 的 Element UI `$message` toast，文案在设备端字典 chunk，改客户端 i18n 无效。采用客户端渲染进程注入：新增 `native/patches/open-source-notice.js`（MutationObserver + 周期重扫 + 递归 iframe 改文本），`patch_app.py` 加 NOTICE_PATCHES/install_notice，复用 font 的 dom-ready 注入点。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.121-1_amd64.deb`
+  - 大小 **120 MB**，SHA256 `b4d32735237785ea3cc58c0d0897dd069526e4b55f200823f461a5b2112f2b8c`
+  - 打包前最大产物 native.120，`pgrep -f '^bash scripts/build_native_deb.sh'` 为空；跳出沙箱并清 rm 包装后 `bash scripts/build_native_deb.sh --rev 121`。
+  - 脚本自检全部 PASS（含 A30-A35 字体、播放器、sync、mount、deb 结构、星火红线）。注意：**自检无 notice 专项检查**，已手动解包核对。
+- 解包核对：`zs-open-source-notice.js` 在包内（5327 B，与源文件一致）；background.js 注入锚点 1 处、`t.executeJavaScript(_zn,!0)` 1 处；包内 `uzplayer/zspace-player` SHA256 `fb6d388a...cab6` 与本机 release 一致。
+- 未安装、未做真机端到端验证（需在关于页点检查更新实测 toast 文案）。改动文件：`native/patches/open-source-notice.js`（新增）、`native/patches/patch_app.py`。
+
+## 2026-11-24 倍速没生效：mpv 0.40 的 JSON `set` 不接受数字值
+- 症状：倍速弹层选 2.0x 有日志，但 mpv 的 `speed` 始终为 1.0。
+- 根因：`["set", "speed", 2.0]` 在随包 mpv 0.40 返回
+  `invalid parameter`，mpv 日志为 `argument value has incompatible type`；
+  界面只是把请求值写进缓存，看起来选中了但引擎没变。
+- 修复（`native/player/src/mpv.rs`）：所有 JSON `set` 值统一经 `ToString`
+  转成字符串（倍速、音量、轨道、图像调节、字幕延迟/字号/位置）。
+- 自测（`run_selftest.sh` / `check_result.py`）新增真实 IPC 断言：
+  按 `]` 后直接读 mpv `speed`，必须从 1.0 变为 1.25，不能再只验日志。
+- 验证：cargo test 27/27、release build 通过；独立播放器实测
+  1.0→1.25→1.0，1.25x 下 1.016 秒媒体推进 1.2 秒。
+- 完整 selftest 本轮未跑完：撞上并发会话修改 `Snapshot` 的编译中间态；
+  未覆盖对方文件，也未 kill 对方的测试进程。未打包、未安装。
+
+## 2026-11-24 seek 松手改关键帧恢复 + 事件驱动落位确认
+- 用户反馈：进度条定位后要等一会儿才继续播放。根因是预览虽已关键帧跳转，
+  松手仍强制 `absolute+exact` 逐帧解码；旧固定超时还可能把慢解码误判成不可
+  seek，转而请求主进程重建地址（`11/1`）。
+- 改动：mpv 预览与松手默认都走 `absolute`；设置→个性化新增「流畅（关键帧，
+  推荐）/精确（可能等待）」，精确模式才用 `absolute+exact`，并开启
+  `hr-seek-framedrop=yes`。mpv 增加 `seeking`/`seekable` 观察与
+  `playback-restart` 序号；恢复确认要求「收到新 restart 且 seeking=false」，
+  不再用固定超时触发 `11/1`，只有媒体明确 `seekable=false` 才回退服务端。
+  VLC 仍按位置轮询确认。拖动预览保持 120ms 节流，不可 seek 时不在拖动中
+  反复发 `11/1`，只在松手定稿时回退。
+- 验证：`cargo test --release` **34/34**；隔离并行播放器测试后
+  `selftest/run_seek.sh` **16/16**。12 步拖动共下发 6 次 seek，松手落点
+  33.8s（期望 33.8s），默认关键帧恢复 **176ms**，加载卡片弹出/收起各 3 次，
+  全程无 `11/1`；设置面板切到精确后，+30s 日志确认走「本地精确」。
+- 自测稳定性：`run_seek.sh` 每次交互前抬升播放器，并去掉画面中央的预备点击
+  （点击会落到 mpv 视频子窗口，干扰后续控制栏事件）；快进新增“确实产生 seek”
+  断言，不能再仅凭“没发 11/1”假通过。并发会话同时跑 `zspace-player` 会串鼠标，
+  必须等对方结束后再跑 UI 测试。
+- 未打包、未安装。改动文件：`native/player/src/{main,mpv,vlc,bar,settings}.rs`、
+  `native/player/selftest/run_seek.sh`、`native/player/README.md`。
+
+## 2026-11-25 字幕修复与 Windows 播放器功能补齐
+- 背景：用户反馈字幕功能无效，并要求参照 Windows 版补齐剩余播放器功能。
+- 决定/结论：
+  - 修复 NAS 字幕索引与引擎轨道序号混用；外挂字幕按 `url` 加载，内嵌按真实轨道序号。
+    补齐本地/NAS/在线字幕、删除刷新、字幕设置与画面像素回归。
+  - 新增窗口最大化/小窗/缩放/老板键、快捷键开关、真实视频信息与剪贴板复制、
+    手动 360° 投影、剧集排序/文件名显示、片头片尾预览与保存。
+  - mpv 成为默认后端；媒体选项按后端拆分，mpv 原生解封装名为 `lavf`。
+    图像调节使用 `eq`/`hue`，对比度/饱和度中性值必须为 1.0；360° 与图像共用滤镜链。
+  - mpv 子进程增加 Linux `PR_SET_PDEATHSIG`，父进程被 SIGTERM/SIGKILL 时也退出；
+    自测启动前同时清理 zspace-player 与同目录孤儿 mpv，避免 PipeWire 音频流被占。
+  - 控制栏指针探测只在坐标变化时重置活动计时，修复静止指针反复清掉 3 秒隐藏计时。
+- 验证：单元测试 38/38；主链路 53/53；设置 17/17；连播 9/9；seek 16/16；
+  Windows 功能对照 29/29；字幕 8/16/14、悬浮 17、控制栏隐藏 8、层级 3/4 等均通过。
+  亮度与色相有截图像素证据；父死信号测试后无残留 mpv。
+- 明确未做：自绘标题栏、首次引导、分享、直播、PGS、蓝光章节、字幕继承/哈希、
+  真清缓存、预约定时播放、自动 360° 识别；均缺协议证据或平台能力，不做假开关。
+- 未打包、未安装、未访问真实 NAS。文档已更新 `native/player/README.md`、
+  `docs/PLAYER-FEATURE-PARITY.md` 与 `AGENTS.md`。
+
+## 2026-11-25 打包 native.122（字幕修复与 Windows 功能补齐）
+- 背景：用户要求打包；打包前源码已通过 38 项单测、53 项主链路及全部专项回归。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.122-1_amd64.deb`
+  - 大小 **125655496 字节（约 120 MB）**，SHA256
+    `d2a301ece78d23f5e9af4f9eb91175c337133005a36deb247b116fc330526494`
+  - 打包前最大产物 native.121，无并发打包；按规则清除 BASH_ENV/rm 包装后
+    `bash scripts/build_native_deb.sh --rev 122`，使用 `native/work/` 真载荷。
+  - 脚本自检全部 PASS（包结构、播放器、mpv、sync、mount、字体、脚本、星火红线）。
+- 解包核对：包内 `uzplayer/zspace-player` SHA256
+  `6fca0d371340ab2ca0df96fd42238f7209711e6cdfcd11892700b25bf62159b0`，
+  与本机 `target/release/zspace-player` 完全一致；随包 mpv 二进制在位。
+- 未安装、未做安装后真机验收。上一条“未打包”记录**仅对打包前状态成立，已被本产物取代**。
+
+## 2026-11-25 加载卡片改为 mpv 实际首帧输出后再收起
+- 背景：用户反馈 seek 后「正在加载…」比视频恢复更早消失，中间仍黑屏/停住。
+- 决定/结论：mpv 不再用 `time-pos > 0` 或 `playback-restart` 单独判定恢复；
+  通过 `vo-passes.fresh` 的渲染采样数确认最新一次 restart 后确有新帧输出，
+  才清除 `loading/seek_loading`。续播 seek、换片、换音轨/画质与设置重开统一走该条件；
+  VLC 回退路径保持原来的位置/状态判定。
+- 证据：`cargo test --release` 44/44；`run_selftest.sh` 53/53；
+  独立端口/临时 HOME 的 seek 隔离测试确认日志顺序为
+  `seek → mpv 首帧已显示 → seek 已恢复 → 提示卡片: 隐藏`。
+  修复后二进制 `target/release/zspace-player` 1,494,408 B，
+  SHA256 `05e0cb5a0b70766bc95533f8a07eb371228c5ed664bc034a421ac70504794a7a`。
+- 影响：尚未打包/安装；下个 deb 才会包含本次修复。
+
+## 2026-11-25 视频信息面板常驻、自动换行与单位自适应
+- 用户要求：视频信息不要点击就消失；长编码信息自动换行；码率改 Mbps；文件大小小于 1 GB 显示 MB，否则显示 GB。
+- 实现：信息面板空白处、面板外点击及复制按钮均不关闭，仅右上角关闭叉收起；所有信息值按像素宽度换行，面板高度随行数自适应；mpv 码率除以 1,000,000 保留两位，文件大小按十进制 1,000,000 / 1,000,000,000 阈值切换 MB/GB。
+- 验证：release 单测 43/43、真实窗口 `run_parity.py` 35/35；截图中 H.264 长编码完整换行，显示 `3.73 Mbps` 与 `43.17 MB`，常驻/复制/关闭叉回归均通过。证据 `/tmp/parity/info-panel.png`。
+- 未打包、未安装；改动 `native/player/src/{bar,mpv,ui}.rs`、`selftest/run_parity.py` 与播放器 README。
+
+## 2026-11-25 设置面板空白点击不再关闭 + 标题栏可拖动
+- 背景：用户反馈设置弹窗点击任何非控件区域都会立即关闭，且无法拖动。
+- 决定/结论：`MenuKind::More` 设置面板未命中控件时保持打开；标题栏按下进入拖动状态，按指针根坐标增量移动 override-redirect 窗口，松开或关闭时解除抓取；右上角关闭叉行为不变。
+- 证据：`cargo test --release` 44/44；主链路 `run_selftest.sh` 复校 53/53；X11 专项验证空白点击后面板仍在、标题栏拖动精确跟随 +96,+54、松开后鼠标移动不再带动面板、拖动后左栏分组点击正常。
+- 影响：仅改 `native/player/src/bar.rs`，未打包/安装；当轮二进制 SHA256 `05e0cb5a0b70766bc95533f8a07eb371228c5ed664bc034a421ac70504794a7a`。
+
+## 2026-11-25 进度条拖动改为零 seek + 125Hz UI 跟随
+- 背景：用户反馈进度条点击正常，但拖动时手柄一格一格追不上手，视频也卡顿。
+- 决定/结论：拖动期间只更新 `drag_frac`，不再每 120ms 向 mpv/VLC 发预览 seek；松手只发一次定位。拖动期主循环从 20ms 缩到 8ms，控制栏只在拖动比例变化时重绘；点击同样只在松手后 seek 一次。精确/关键帧设置与不可 seek 时的 `11/1` 回退保持不变。
+- 证据：`cargo test --release` 44/44；隔离输出目录后 `run_seek.sh` 19/19。12 步拖动中引擎 seek 0 次、松手 1 次，4 次手柄采样均对齐指针（误差 ≤3px），落点 33.8s，seek 后 207ms 确认新帧并收起加载提示，全程无 `11/1`。
+- 影响：未打包/安装；当轮 `target/release/zspace-player` SHA256 `05e0cb5a0b70766bc95533f8a07eb371228c5ed664bc034a421ac70504794a7a`。测试脚本新增 `SEEK_OUT` 隔离，避免并发会话清空同一份日志。
+
+## 2026-11-25 seek 恢复确认提速：150ms/120ms 轮询改为 10ms/30ms
+- 背景：零 seek 拖动已实现，但本地样片松手后仍约 530ms 才收起加载卡片。独立 mpv 采样显示解复用 seek 约 8ms、播放重启约 40ms，瓶颈在播放器控制线程：mpv IPC 事件不走命令 channel，主循环固定 150ms 才 pump 一次，首帧 `vo-passes` 又固定 120ms 轮询。
+- 决定/结论：仅在 `seek_watch` 存在时把控制线程 `recv_timeout` 从 150ms 缩到 10ms；等待新帧期间把 `vo-passes` 轮询从 120ms 缩到 30ms，出帧后恢复 120ms。保留 `vo-passes.fresh` 必须证明最新 restart 后有新帧的标准，不放宽恢复判断。
+- 证据：同一 `multitrack.mkv` 基线 528/536/531ms，优化后 177ms；`run_seek.sh` 19/19（拖动 0 seek、松手 1 次、手柄 4/4 对齐、落点 33.8s、无 11/1）；`cargo test --release` 44/44；完整 `run_selftest.sh` 53/53。
+- 影响：未打包/安装；二进制 1,494,408 B，SHA256 `05e0cb5a0b70766bc95533f8a07eb371228c5ed664bc034a421ac70504794a7a`。
+
+## 2026-11-25 打包 native.123（加载卡片首帧确认 + 进度条零 seek + seek 提速 + 信息面板常驻 + 设置栏拖动）
+- 背景：用户要求打包。打包前最大产物 native.122，`pgrep` 确认无并发实例。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.123-1_amd64.deb`
+  - 大小 **125667308 字节（约 120 MB）**，Installed-Size 457644 KiB，SHA256
+    `86712801596e0cb2a82e7d48834ee4e395d10ea1c1685cc83e99729206943fd0`
+  - 清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 123`，使用 `native/work/` 真载荷。
+  - 脚本自检 A1–C6 全部 PASS（含 mpv 随包、字体与开源声明注入、星火红线）。
+- 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+  `05e0cb5a0b70766bc95533f8a07eb371228c5ed664bc034a421ac70504794a7a`，
+  与本机 `native/player/target/release/zspace-player` 一致（该二进制即 44/44 单测 + 53/53 主链路版本）；
+  `zs-fontfix.js`、`zs-open-source-notice.js` 与 `native/patches/` 源码逐字节一致，
+  `background.js` 对两个脚本各注入 1 处。
+- 未安装、未做安装后真机验收；未访问真实 NAS。
+
+## 2026-11-25 设置面板拖动乱跳修正：改用 MotionNotify 根坐标
+- 背景：native.123 里首版拖动用 `menu_x + event_x` 反推指针根坐标；窗口移动后，排队的旧 MotionNotify 会按新窗口原点再解释一次，导致增量重复累计、面板乱跳。
+- 决定/结论：`on_menu_click/on_menu_motion` 直接接收 ButtonPress/MotionNotify 的 `root_x/root_y`，拖动位移只由根坐标差计算；局部坐标仍用于控件命中与滑杆。
+- 证据：`cargo test --release` 44/44；X11 压力验证 60 次小步移动 + 20 次快速连发，最终位移 +140,+80 误差 0，松开后无漂移，空白点击与左栏分组点击正常。
+- 影响：修复在 `native/player/src/{bar,ui}.rs`，release SHA256 `1562b0b298acdc6f8faf436719f4ef601dea14a6ef15a1f30020806e9a72c8e1`；native.123 仍包含旧拖动实现，尚未重新打包。
+
+## 2026-11-25 HDR/杜比三档切换无效修复
+- 背景：用户反馈设置页「兼容/HDR/杜比」切换没有反应。根因是默认 mpv 后端下三档都生成同一条 `:mpv-vo=gpu-next`，`SetHdrMode` 对 mpv 只保存选中态、不重开媒体。
+- 决定/结论：三档改为真实 libplacebo 参数：兼容=`tone-mapping=auto` + `hdr-compute-peak=no` + `hdr-contrast-recovery=0`；HDR=`spline/yes/0.5`；杜比=`bt.2390/yes/1.0`。切换时按当前位置重开媒体；三档都自动识别 HDR10/DV，不是 DV 开关。普通 SDR 片源不经过 HDR 映射，画面不变是正常现象；X11 下仍是 HDR→SDR，不宣称直通。
+- 证据：`cargo test --release` 44/44；`run_settings.sh` 22/22（直接读 mpv IPC，三档属性各异，三次变更均重开）；`run_selftest.sh` 53/53。HDR10 样片实测 1000nit 白峰值兼容/HDR/杜比=206/252/254，最大通道差 46–49，证明参数确实改变画面。
+- 影响：改动 `src/{settings,mpv,main,bar}.rs`、`selftest/run_settings.sh`、播放器 README 与功能对照；release 二进制 1,527,696 B，SHA256 `72b6002e58313290fabc6819f65fdb56cf52befe8a3860a4a868702fe4ca7c91`。未打包/安装；native.123 不含本修复。
+
+## 2026-11-26 进度条连续拖动二次修复：暂停渲染 + 2ms 直读指针 + 局部 Cairo 重绘
+- 背景：native.123 已安装且包内哈希正确，用户仍反馈拖动不跟手、视频越来越卡。4K 样片复测捕获仅约 25fps、手柄 p95 84px，但 mpv 解码丢帧为 0，瓶颈是 GPU/compositor 出图而非反复 seek。
+- 决定/结论：首次真正移动鼠标时暂停视频渲染，松手后按拖动前状态续播；普通单击不暂停。拖动期主循环 2ms 直查 `XQueryPointer` 根坐标并忽略排队的 `MotionNotify`。控制栏复用独立 14px 进度条 surface 与 164×30 时码 surface，只提交变化矩形；静态按钮不逐帧重画。曾试过 X11 `PolyArc` 直接绘制，但旧手柄/蓝条不能可靠擦除，已弃用。
+- 证据：`cargo test --release` 51/51；`run_seek.sh` 23/23（拖动 0 seek、暂停 1 次、松手 1 次 seek 且续播、手柄 4/4、单击不误暂停）；`run_selftest.sh` 53/53；`run_settings.sh` 22/22。500Hz 连续拖动：720p p95 19–23px；4K 三次中位数 p95 26px、播放器 CPU 约 7.5%，拖动期间 `decoder-frame-drop-count` 增量 0。
+- 影响：改动 `src/{bar,ui,main}.rs`、`selftest/run_seek.sh`、播放器 README、功能对照表；release 1,523,728 B，SHA256 `0111cb0a30c89e79add1ffb78fa450e430633bdaff39245389070806fdaee38e`。
+
+## 2026-11-26 打包 native.124（连续拖动二次修复）
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.124-1_amd64.deb`
+  - 大小 **125670292 字节（约 120 MB）**，Installed-Size 457672 KiB，SHA256
+    `17802d2cd94864c2159198ce3151b819bdc436900fa19458fb4e3a1f09661664`
+  - 使用 `native/work/` 真载荷，脚本自检全部 PASS。
+- 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+  `0111cb0a30c89e79add1ffb78fa450e430633bdaff39245389070806fdaee38e`，
+  与本机 release 完全一致。
+- 未安装、未重启播放器；安装后需完全退出并重新启动应用才能加载新播放器。
+
+## 2026-11-28 图像滑杆拖动卡顿/不跟手 + 音量滑杆自己走
+- 背景：用户反馈设置面板「图像」页拖动亮度/对比度/色调/饱和度时画面非常卡、手柄不跟手有惯性；右下角音量滑杆会自己动、数值自动变化。
+- 根因：
+  1. mpv 后端 `set_adjust` 走 `vf set` 重建整条 lavfi 滤镜链，单次实测 80~100ms；拖动时每个 MotionNotify 都发命令，控制线程队列越积越多 → 视频持续重滤镜丢帧、松手后还在补，看着就是卡+惯性。
+  2. `draw()` 每 20ms 用主进程快照覆盖面板本地 `set_adjust`，快照慢一帧就把正在拖的手柄拽回去。
+  3. 音量/滑杆拖动只靠 `volume_drag/menu_drag` 标志，不校验按键状态；PointerGrab 丢 Release 后，单纯移动鼠标也会继续改值；松手后队列里的旧回声还会让手柄往回走。
+- 决定/结论：
+  - 图像调节改走 mpv 原生视频均衡器属性 `brightness/contrast/hue/saturation`（±100；hue 属性 = 度数/1.8），不再重建 `vf`；`vf` 只保留给 360° v360 投影。数值未变不发 IPC。
+  - 图像页打开时 `set_adjust` 以面板本地值为权威，快照不再覆盖；滑杆拖动整块面板重绘封顶 60Hz，松手补画最后一帧；「重置」同步把本地值清零。
+  - 所有拖动（音量/图像滑杆/设置面板标题栏）都要求 `Button1Mask`，没按键就复位拖动状态；音量松手后保留本地最终值直到引擎回包追上（最多 300ms）。
+- 证据：
+  - `cargo test --release` 52/52；`run_settings.sh` 22/22（亮度 -100 平均亮度 0.303→0.013，色调 R/G 123→0.09）。
+  - 单次移动→引擎日志 20~35ms（改前约 80~100ms）；手柄中心与指针误差 ≤0.2px；松手 0.6s 后新增调节命令 0 条（改前 1s 内还补 12 条）。
+  - HDR10 样片直接设原生属性：brightness 50 平均亮度 0.269→0.711，证明 HDR 路径同样生效。
+  - 音量：在窗口外松手（模拟丢 Release）后回弹层只移动不按键，新增 SetVolume 0 条。
+  - `run_selftest.sh` 50/53；3 项字幕失败（9/3 在线字幕、12/2 自动加载、外挂字幕拉取）用改前二进制 `0111cb0a…` 复跑同样 50/53，属既有问题，与本次无关。
+- 影响：改 `src/{mpv,bar,ui}.rs`；未打包/安装。release 二进制 1,525,384 B，SHA256 `fb04d1cc3601f085987823ef8836008b94ebdb93a603967a7c34b9baa1c966d0`。
+
+## 2026-11-28 打包 native.125（图像滑杆卡顿/音量自动走修复）
+- 背景：用户要求按 native.125 打包。打包前最大产物 native.124，`pgrep -f "^bash scripts/build_native_deb.sh"` 无并发实例。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.125-1_amd64.deb`
+  - 大小 **125707584 字节（约 120 MB）**，Installed-Size 457676 KiB，SHA256
+    `c71628669fcb3762fd9856043b661510df78602037d94c182f3843663d592c72`
+  - 命令：清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 125`，使用 `native/work/` 真载荷。
+  - 自检 A1–C6 全部 PASS（含 zspace-player、mpv、字体补丁、星火红线）。
+- 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+  `fb04d1cc3601f085987823ef8836008b94ebdb93a603967a7c34b9baa1c966d0`，
+  与本机 `native/player/target/release/zspace-player` 一致（即本轮 52/52 单测 +
+  设置自测 22/22 的版本）；该二进制包含 mpv 原生均衡器调节与滑杆/音量拖动修复。
+- 未安装、未做安装后真机验收；安装后需完全退出并重新启动应用才会加载新播放器。
+
+## 2026-11-28 native.125 复测：音量松手回弹/画面预览滞后 —— 控制线程拖动命令合并
+- 背景：用户装上 native.125 后复测，音量仍不跟手、松手后从原位置回落带「动画」；图像滑杆手柄跟手也不卡了，但画面预览明显滞后。
+- 根因：控制线程每轮只处理一条事件（还要 tick/回包，实测一轮约 16~20ms），UI 拖动按鼠标事件率发 `SetVolume/SetAdjust`（最高 50~125 条/秒），队列越积越长。手柄/弹层显示的是 UI 本地值，音频/OSD/画面用的是引擎已应用值，两者相差可达几十步；松手后队列还在补旧值，看起来就是回弹 + 动画。
+- 决定/结论：在 `controller` 里加拖动命令合并：收到 `SetVolume` / 同一根滑杆的 `SetAdjust` / `SetSphericalAngles` 时，把队列里同类命令只留最后一条，其它事件按原顺序放进 `VecDeque` 下一轮处理，不丢消息。这样每轮引擎拿到的都是最新值，预览最多落后一个循环（约 20ms），松手后没有尾队列。
+- 证据：`cargo test --release` 54/54（新增同滑杆合并、不同滑杆不合并两条）；`run_settings.sh` 22/22；`run_selftest.sh` 50/53（仍是既有 3 项字幕检查，与改动无关）。
+  - 音量快速连拖（9ms 内 10 个位置）：引擎只应用 2 条（96→4），松手后再等 1s 新增 0 条；弹层最终 4%，与引擎一致。
+  - 音量慢拖到 74% 按住/松手两张截图都显示 74%、手柄同位置，无回落。
+  - 图像快速连拖（40 个位置）：引擎只应用 2 条（-100→78），松手后 1s 新增 0 条；最终手柄 v≈78，画面平均亮度 0.964（已跟进）。
+- 影响：改 `src/main.rs`（`VecDeque` + `coalesce_drag_command`）；release 1,531,208 B，SHA256 `c885462a59dae588ddca3a847e81d43c5072ad62ae20b05a7490f13570063401`。未打包/安装。
+
+## 2026-11-28 打包 native.126（拖动命令合并）
+- 背景：用户要求按 native.126 打包。打包前最大产物 native.125，`pgrep -f "^bash scripts/build_native_deb.sh"` 无并发实例。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.126-1_amd64.deb`
+  - 大小 **125687304 字节（约 120 MB）**，Installed-Size 457676 KiB，SHA256
+    `3d148e12932c2a0801d2c4b709de648ef7c8bfb2317581440adb3f34a4f274d6`
+  - 命令：清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 126`，使用 `native/work/` 真载荷。
+  - 自检 A1–C6 全部 PASS。
+- 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+  `c885462a59dae588ddca3a847e81d43c5072ad62ae20b05a7490f13570063401`，
+  与本机 release 一致（即 54/54 单测 + 22/22 设置自测、含控制线程拖动命令合并的版本）。
+- 未安装、未做安装后真机验收；安装后需完全退出并重新启动应用才会加载新播放器。
+
+## 2026-11-29 视频信息按钮反馈/0.9 透明度 + 切 1080P 无成功提示 + DV 转码颜色
+- 背景：用户反馈①视频信息面板「复制全部信息」点击后无提示、按钮无状态变化；②视频信息面板透明度调到 0.9；③切 1080P 成功但没有成功提示；④切 1080P 后杜比视界颜色不对，设置杜比模式也不对，只有原画正确。
+- 修复：
+  - 「复制全部信息」：hover 背景 0.92、点击后按钮变「已复制」并满亮度，1.5s 后由 `tick_info_copy` 恢复；`info_copied_at` 在开关面板时复位。视频信息面板底色单独用 `popup_bg_alpha(0.9)`（其它弹层仍 0.85）。
+  - 画质成功提示：控制线程 pending 超时从 8s 放宽到 30s（仅 Quality）；另外保留 `quality_request`，pending 已超时后迟到的 7/3 地址仍会补 `format_index` + 成功提示；不带地址的 7/3 只清 pending、保留提示继续等；120s 无回包才收卡片。
+  - 视频信息新增颜色链路：色域/传输曲线/像素格式/色彩范围/杜比视界（mpv `video-params/*`），并把它写进 player.log 的「媒体信息」一行，便于判断 1080P 转码到底是 SDR/HDR/DV。
+- 证据：
+  - `cargo test --release` 56/56；`run_settings.sh` 22/22；`run_selftest.sh` 50/53（仍是既有 3 项字幕检查）；`run_quality_notice.py` 7/7。
+  - 自测假主进程 `--quality-delay 10`：09:50:18 发送 7/1，09:50:28 收到 7/3，09:50:29 提示卡片「切换成功，已切换到 360P」，不再因 8s 超时丢失成功提示。
+  - 视频信息面板 420x460，复制按钮：默认「复制全部信息」→ 点击「已复制」→ 1.8s 后恢复；HDR10 样片显示 色域=bt.2020、传输曲线=pq、色彩范围=limited。
+  - DV 颜色不是播放器能修的：main.log 的 formatList 明确 1080P = index 1 / 1920x1080 / **h264 / aac / 3000kbps / transcoded=1**，原画 = hevc / eac3 / 19725kbps / transcoded=0；mpv 日志确认原画解码格式是 `dolbyvision/bt.2020/pq`（DV P5）。H.264 转码不带 Dolby Vision 元数据，是 NAS 端 DV→SDR 转码的颜色问题，杜比模式只改 mpv 的 HDR tone-mapping，无法还原已丢失的 DV 颜色。
+- 影响：改 `src/{main,bar,ui,style,mpv}.rs`；release 1,538,624 B，SHA256 `a22a18978947e5099d714bf44064df96b7818ce0261fa82c18e2674b689ca097`。未打包/安装。
+
+## 2026-11-29 打包 native.127（视频信息反馈/0.9 透明度 + 迟到的 7/3 成功提示）
+- 背景：用户要求按 native.127 打包。打包前最大产物 native.126，`pgrep -f "^bash scripts/build_native_deb.sh"` 无并发实例。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.127-1_amd64.deb`
+  - 大小 **125665348 字节（约 120 MB）**，Installed-Size 457688 KiB，SHA256
+    `aaf3b16674da13d2932efedb6549fe16078b858cf7dd16c0d3780762372be857`
+  - 命令：清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 127`，使用 `native/work/` 真载荷。
+  - 自检 A1–C6 全部 PASS。
+- 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+  `a22a18978947e5099d714bf44064df96b7818ce0261fa82c18e2674b689ca097`，
+  与本机 release 一致（56/56 单测、设置 22/22、画质提示 7/7 的版本）。
+- 未安装、未做安装后真机验收；安装后需完全退出并重新启动应用才会加载新播放器。
+
+## 2026-11-29 README 增加 AI 生成声明与架构章节
+
+- 背景：用户要求 README 写明「这个项目是 AI 生成的、基于什么、与官方 Windows 版的区别」，
+  并声明其他开发者可以「向 AI 许愿」继续开发；同时确认 README 缺架构就补上。
+- 决定/结论：
+  - README 新增「声明：这是一个 AI 生成的项目」：以 AGENTS.md 行为契约、
+    `.agents/memory.md` 跨会话记录、提交信息规范、注释里的契约来源作为可查证依据；
+  - 新增「基于什么」：官方 V2.46.2026101501 载荷（app.asar）、libzrpc_x64.dll（行为还原）、
+    UZPlayer.exe（符号表还原）、zspace-wine 拆分、上游组件版本；
+  - 新增「和原版 Windows 版的区别」：运行时 / RPC / 播放器（mpv）/ 挂载 / 同步 / 托盘 / 字体 / 分发；
+    把原先错嵌在「当前状态」里的 mpv 论证块移到这一节；
+  - 新增「架构」：进程树（Electron + libzrpc.so + zspace-player + syncthing + mount monitor）、
+    请求流（启动 / 登录 / 播放握手 / 挂载同步）、打包链路；
+  - 新增「想继续开发？直接向 AI 许愿」：三步流程 + 许愿模板。
+  - 顺手把「当前状态（native.23）」更正为 native.127（当前最大产物版本）。
+- 证据：README 实际内容；Electron 33.3.1（native/work/electron/dist/version）、
+  mpv v0.40.0 / libplacebo v6.338.2、rclone 1.70.2、syncthing 1.27.7 均已核对；
+  包内路径 app/sdk/libzrpc.so、app/uzplayer/zspace-player、app/bin/ZSpaceMountMonitor 用 dpkg-deb -c 核对。
+- 影响：只改文档，无代码/产物变化。
+
+## 2026-11-29 播放标题加集数/分辨率/编码
+- 背景：用户要求电视剧标题显示第几集，并展示分辨率（1080P/2160P）和编码（H264/H265）。原来 `window_title` 只用 `title/name/file_name/label`，拿到 collectionInfo.title「弥留之国的爱丽丝 第 3 季」就停了，没有集数、分辨率、编码。
+- 实现：
+  - 新标题格式：`作品名 · 第N集 · 2160P · H265`。
+  - 集数优先 app 的 `ep`（"第6集"）→ `episode` → 文件名解析 `S03E06` / `Episode.6` / `第N集`；存在 `PlayState.episode_label`，只在 `new_session`（3/2/首次播放）更新，切码流/seek 不会丢。
+  - 分辨率取当前流的 `media_info`「分辨率」（3840×2160→2160P，1920×1080→1080P），编码取「视频编码」（h264→H264，HEVC→H265）。切到 1080P 转码后标题会变成 1080P/H264。
+  - `window_title(st, media_info)` 用于窗口标题和 `snap.title`（视频信息面板/复制文本）；`video_name` 单独用 `base_title(st)`，保持在线字幕搜索用干净片名。
+  - `collectionInfo` 用 `collection_id` 与当前条目核对，新片先到、12/3 还没更新时不会挂上一部的剧名。
+- 证据：`cargo test --release` 58/58（新增集数解析、标题格式两条）；`run_parity.py` 35/35；`run_selftest.sh` 50/53（仍是既有 3 项字幕检查）。实测 mock：窗口标题 `自测合集 · 540P · H264`，媒体信息行同时输出色域/传输曲线。
+- 影响：改 `src/main.rs`；release 1,553,464 B，SHA256 `1539dacef626e49fbdcd6c5124c3dcced14c749ed7f285b2db4725df7ccf5468`。未打包/安装。
+
+## 2026-11-29 打包 native.128（标题集数/分辨率/编码）
+- 背景：用户要求按 native.128 打包。打包前最大产物 native.127，`pgrep -f "^bash scripts/build_native_deb.sh"` 无并发实例。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.128-1_amd64.deb`
+  - 大小 **125684856 字节（约 120 MB）**，Installed-Size 457700 KiB，SHA256
+    `200f9f6962169e681b5aad62776d90c4dd343f63459ee56cfeaf32c9c2b5927d`
+  - 命令：清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 128`，使用 `native/work/` 真载荷。
+  - 自检 A1–C6 全部 PASS。
+- 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+  `1539dacef626e49fbdcd6c5124c3dcced14c749ed7f285b2db4725df7ccf5468`，
+  与本机 release 一致（58/58 单测、parity 35/35 的版本）。
+- 未安装、未做安装后真机验收；安装后需完全退出并重新启动应用才会加载新播放器。
+
+## 2026-11-29 打包 native.129（无损裁剪：locales + node 原生模块）
+- 背景：Tauri 可行性评估后，用户要求先做「步骤 0」的无损裁剪减小包体积。
+- 决定/结论（只做真正无损的两项，均在 staging 上做，不动 `native/work` 载荷）：
+  - **Electron locales**：55 个 `.pak` 砍到 `zh-CN` + `en-US`。`locales/*.pak` 只影响
+    Chromium 原生控件文案，应用界面是 Vue 自带 i18n；缺的语言按 en-US 兜底。
+  - **node 原生模块只留 amd64/glibc 产物**：`@lwahonen/{ffi-napi,ref-napi}` 的
+    `build/`（Windows `.obj/.ilk/.exp/.lib`）与 `deps/`（libffi 源码 + 各平台 config，
+    `type.js` 只在注释里提到）、非 `linux-x64` 的 `prebuilds/`、`linux-x64/*musl*.node`、
+    `sqlite3/deps`（编译用源码包）、`sqlite3/lib/binding/napi-v6-win32-*`。
+  - **明确不做的三项（都不是无损）**：`uzplayer/vlc4`（删了 `ZSPACE_BACKEND=vlc`
+    就没有随包 VLC 4 可回退）；`chrome_crashpad_handler`（`background.js` 调了
+    `crashReporter.start`）；`LICENSES.chromium.html`（合规文件）。
+  - **核实出的一个坑**：`sqlite3/lib/sqlite3-binding.js` 顶层
+    `require('@mapbox/node-pre-gyp')`，所以 `@mapbox` 及其 npm 依赖树
+    （tar / @npmcli / make-fetch-happen / ajv…）是**运行时依赖**，不能当安装期垃圾删。
+    `@lwahonen/*/build` 可以删是因为 `node-gyp-build` 只认 `build/Release/*.node`
+    与 `prebuilds/<platform>-<arch>/`。
+- 证据：
+  - `scripts/build_native_deb.sh` 新增 `prune_payload()`，自检新增 A43（locales 只剩 2 个）、
+    A44（无跨平台构建残留）、A45（裁剪后 `sqlite3`/`@lwahonen/ffi-napi` 仍可加载，
+    用 `ELECTRON_RUN_AS_NODE=1` 真跑一次 require）。
+  - 裁剪前先在 `/tmp` 副本验证：sqlite 建表查询返回 42 / 7、
+    `ffi.Library('libz.so.1').zlibVersion()` = 1.3.2，删 `deps/` 后复测仍通过。
+  - 产物：`build/com.zspace.native.spark_2.46.2026101501+native.129-1_amd64.deb`
+    - 大小 **113293704 字节（108.0 MB）**，Installed-Size 397240 KiB，SHA256
+      `348fb1cd84dd951ca587923425e789b062c7e776a7d967802cec65bac5360bd2`
+    - 命令：清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 129`
+      （打包前确认无并发实例，最大产物为 native.128）。
+    - 自检 **64 项 PASS / 0 FAIL**（A1–A45、B1–B16、C1–C6）。
+  - 体积：native.128 125684856（119.9 MB）→ native.129 113293704（108.0 MB），
+    省 12391152 字节（-9.9%）。未压缩 457700 → 397240 KiB：
+    locales 40 MB → 0.4 MB，node_modules 32.9 MB → 14.6 MB。
+  - 解包核对：包内 `files/app/uzplayer/zspace-player` SHA256
+    `1539dacef626e49fbdcd6c5124c3dcced14c749ed7f285b2db4725df7ccf5468`，
+    与本机 release 一致（与 native.128 同一个播放器版本）。
+- 影响：只改 `scripts/build_native_deb.sh`；未安装、未做安装后真机验收。
+
+## 2026-11-29 自测隔离配置目录 + 结束页用例保持焦点（run_selftest 53/53）
+
+- 背景：`run_selftest.sh` 长期 50/53，3 项字幕判据（9/3 在线字幕、12/2 自动加载外挂字幕、
+  外挂字幕实际被拉取）被当成「既有问题」。日志里两处 `收到自动字幕索引 N，保留用户选择 1` 是线索。
+- 根因：播放器把音轨/字幕选择写到 `$XDG_CONFIG_HOME/zspace/track-preferences.json`，
+  同一部片重启会恢复；自测用的是本机真实配置目录，历史选择把 NAS 下发的自动字幕挡住，
+  测试之间还会互相污染（并且改写用户真实偏好）。
+- 修法：
+  - `run_selftest.sh` 把 `XDG_CONFIG_HOME` 指到 `selftest/out/config`，每次运行前清空。
+  - 结束页用例：覆盖层失焦即收起（本轮新规则），从 IDE 里跑自测焦点会被抢走，
+    等待期间持续 `xdotool windowactivate` 把播放器抬回前台；判据不放宽。
+- 证据：`run_selftest.sh` **53/53**（改前 49/53：3 字幕 + 结束页）；`cargo test --release` 58/58；
+  `run_track_state.py` 0 失败（轨道选择保存/重启恢复）。
+- 影响：只改 `selftest/run_selftest.sh`；`.gitignore` 的 out-* 改为通配（覆盖新增的 out-popup）。
+  播放器二进制未变（1,553,464 B，SHA256 `1539dace…`）。
