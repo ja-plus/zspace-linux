@@ -3265,3 +3265,17 @@ Bash 调用里。
   `run_track_state.py` 0 失败（轨道选择保存/重启恢复）。
 - 影响：只改 `selftest/run_selftest.sh`；`.gitignore` 的 out-* 改为通配（覆盖新增的 out-popup）。
   播放器二进制未变（1,553,464 B，SHA256 `1539dace…`）。
+
+## 2026-11-29 打包 native.130（开源提示补丁随包）
+- 背景：用户要求按 native.130 打包，并确认开源提示补丁落进载荷。native.128 的 `native/work/app/extracted` 和包内都没有 `zs-open-source-notice.js`，因为补丁是之后才加进 `patch_app.py` 的。
+- 构建脚本加固：
+  - `patch_app.py` 返回非 0 时直接 `die`，不再静默继续；
+  - 新增自检 A46「开源提示脚本随包」、A47「开源提示补丁已打」（`background.js` 中 `zs-open-source-notice.js` 恰好 1 处）、A48「开源提示文案在位」（`此版本为开源实现`）。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.130-1_amd64.deb`
+  - 大小 **113293912 字节（约 108 MB）**，Installed-Size 397244 KiB，SHA256
+    `3b11b670079d91c63815a5dbe6f7306a4be385c36fdf1b34d3fe72e560b42307`
+  - 自检 A1–A48 全部 PASS（含 A46–A48 开源提示三项）。
+  - 解包确认：包内 `files/app/zs-open-source-notice.js`（5327 B）在位，`background.js` 中注入引用 1 处；
+    `uzplayer/zspace-player` SHA256 `1539dace…ccf5468` 与本机 release 一致。
+- 说明：包体从 120 MB 降到 108 MB，是本轮构建脚本里 locales（只留 zh-CN/en-US）和跨平台构建残留裁剪生效，不是删功能。
+- 未安装、未做安装后真机验收；安装后需完全退出并重新启动应用。
