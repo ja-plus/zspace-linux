@@ -110,4 +110,35 @@ zspace_windows_*.exe            NSIS 安装包（约 321 MB）
 - 官方 `bin/filter.txt`（50 条排除规则）随包：
   `packaging-native/mount-filter.txt`。
 
+## 8. 播放器运行时（VLC 4 + libplacebo）
+
+- 官方 Windows `uzplayer/libvlccore.dll` 是 **VLC 4.0.0-dev**，
+  插件目录含 `libplacebo_plugin.dll` / `libplacebo_vk_plugin.dll`。
+  HDR / Dolby Vision 能做对，靠的就是 libplacebo 输出。
+- **发行版的 VLC 4 不能用**：Ubuntu `videolan/master-daily` PPA 的
+  `libvlccore.so.9` 里 configure 参数写着 `--disable-libplacebo`。
+- 本项目取自 VideoLAN 官方 nightly snap（带 libplacebo）：
+  `https://artifacts.videolan.org/vlc/nightly-snap/20260511-0434/vlc_4.0.0-dev-37046-g6bfcad4267_amd64.snap`
+- 版本：`4.0.0-dev Otto Chriek`（snap 内 `libvlc.so.12` / `libvlccore.so.9`）。
+- 落盘 `native/work/vlc4/`（`lib/` + `lib/vlc/plugins`，裁剪后 **29 MB**），
+  打包时若该目录存在就带到 `uzplayer/vlc4/`；默认后端已是 mpv（见 §9），
+  正式包只带 mpv，VLC 4 仅留给 `ZSPACE_BACKEND=vlc` 回退。
+  `native/work/` 已 gitignore，不入库。
+- 裁剪清单：删 `gui`(Qt)、`stream_out`、`visualization`、`services_discovery`、
+  `lua`、`misc/libmedialibrary_plugin.so`、`access/{dcp,live555,smb2}`、
+  `codec/aribcaption`；用 snap 的 `usr/libexec/vlc/vlc-cache-gen` 预生成 `plugins.dat`。
+- **依赖走系统，不要带 snap 自带的 `usr/lib/x86_64-linux-gnu`**：
+  那批库与系统 Mesa 冲突，xcb_window 初始化后直接段错误。
+- 需要系统 `libplacebo338`（插件按 SONAME 依赖它）和 `libpulse0`，已写进 deb Depends。
+
+## 9. 播放器运行时（mpv，默认后端）
+
+- `native/work/mpv/`（`bin/mpv` + `lib/`，共 **6.4 MB**），打包时装到 `uzplayer/mpv/`
+  （见 `scripts/build_native_deb.sh` 的 `real_payload` / 自检 A40–A42）。
+- 版本核对：`native/work/mpv/bin/mpv --version`
+  → `mpv v0.40.0`、`libplacebo v6.338.2`，FFmpeg 走系统（6.1.5）。
+- 选它的唯一原因：Dolby Vision Profile 5 只有 mpv 的 `--vo=gpu-next` + libplacebo
+  能还原颜色（VLC 4 的 libplacebo 输出不喂 dovi 元数据，实测整体发绿，见 README 对照表）。
+- 安装包只带 mpv；libvlc 后端代码保留，`ZSPACE_BACKEND=vlc` + `ZSPACE_VLC4_DIR` 可回退。
+
 

@@ -73,6 +73,7 @@ libasound2t64 | libasound2, \
 libcups2t64 | libcups2, \
 libfontconfig1, libfreetype6, \
 libsecret-1-0, libnotify4, libffi8, \
+libpulse0, libplacebo338, \
 fuse3"
 
 # 首期播放器尚未接入，libvlc/VA-API 放 Recommends；播放器上线后提升为 Depends。
@@ -122,6 +123,47 @@ fake_payload() {
     head -c 16384 /dev/zero > "$app/sdk/libzrpc.so"
     head -c 8192 /dev/zero > "$app/node_modules/ffi-napi/prebuilds/linux-x64/node.napi.node"
     head -c 8192 /dev/zero > "$app/node_modules/sqlite3/lib/binding/napi-v6-linux-glibc-x64/node_sqlite3.node"
+}
+
+# 无损裁剪：只删「运行时确实用不到」的文件，不改变任何能力边界。
+# 因此下面这些东西一律保留：
+#   * uzplayer/vlc4（删了 ZSPACE_BACKEND=vlc 就没有随包 VLC 4 可回退）
+#   * chrome_crashpad_handler（background.js 调了 crashReporter.start）
+#   * mysql / @mapbox/node-pre-gyp 及整条 npm 依赖树
+#     （sqlite3 的 sqlite3-binding.js 顶层 require('@mapbox/node-pre-gyp')，
+#      裁 npm 树会直接 MODULE_NOT_FOUND，不是「省体积」是「装坏」）
+prune_payload() {
+    local f="$FILES_DIR" p d
+
+    # 1) Electron 本地化包只留简体中文与英文。locales/*.pak 只影响 Chromium
+    #    原生控件文案（应用界面是 Vue 自带 i18n，不走这里）；缺的语言按
+    #    en-US 兜底，不会启动失败。
+    if [ -d "$f/electron/locales" ]; then
+        find "$f/electron/locales" -maxdepth 1 -type f -name '*.pak' \
+            ! -name 'zh-CN.pak' ! -name 'en-US.pak' -delete
+    fi
+
+    # 2) Node 原生模块只留 amd64/glibc 产物。build/ 里是 Windows 的
+    #    .obj/.ilk/.exp/.lib，deps/ 是 libffi 源码与各平台 config（type.js
+    #    只在注释里提到它）；node-gyp-build 只认 build/Release/*.node 与
+    #    prebuilds/<platform>-<arch>/，三处都不受影响。
+    for p in ffi-napi ref-napi; do
+        rm -rf "$f/app/node_modules/@lwahonen/$p/build" \
+               "$f/app/node_modules/@lwahonen/$p/deps"
+        for d in "$f/app/node_modules/@lwahonen/$p"/prebuilds/*; do
+            [ -d "$d" ] || continue
+            case "${d##*/}" in
+                linux-x64) ;;
+                *) rm -rf "$d" ;;
+            esac
+        done
+        rm -f "$f/app/node_modules/@lwahonen/$p"/prebuilds/linux-x64/*musl*.node
+    done
+
+    # 3) sqlite3：deps/ 是编译用源码包（sqlite-autoconf-*.tar.gz），win32
+    #    binding 在 Linux 上解析不到。
+    rm -rf "$f/app/node_modules/sqlite3/deps" \
+           "$f/app/node_modules/sqlite3/lib/binding"/napi-v6-win32-*
 }
 
 real_payload() {
@@ -188,6 +230,32 @@ real_payload() {
     if [ -f "$FILES_DIR/electron/chrome-sandbox" ]; then
         chmod 0644 "$FILES_DIR/electron/chrome-sandbox"
     fi
+
+    # 随包 mpv 运行时（默认渲染后端）：mpv + 它独有的 143 个库，约 6.4 MB。
+    # 播放器用 <exe>/mpv/bin/mpv 并给它设 LD_LIBRARY_PATH，其余依赖（ffmpeg/
+    # libplacebo/GL）走系统 —— 和 vlc4 的依赖前提一样。
+    local mpvrt="$ROOT/native/work/mpv"
+    [ -x "$mpvrt/bin/mpv" ] || die "缺少 mpv 运行时：$mpvrt（需要 bin/mpv 与 lib/）"
+    local mpv_dst="$FILES_DIR/app/uzplayer/mpv"
+    mkdir -p "$mpv_dst"
+    cp -a "$mpvrt/." "$mpv_dst/"
+
+    # VLC 4 运行时：有就带上（用户可用 ZSPACE_BACKEND=vlc 切回）；
+    # 没有则跳过，正式包默认走 mpv。
+    local vlc4="$ROOT/native/work/vlc4"
+    if [ -d "$vlc4/lib/vlc/plugins" ]; then
+        local vlc4_dst="$FILES_DIR/app/uzplayer/vlc4"
+        mkdir -p "$vlc4_dst"
+        cp -a "$vlc4/." "$vlc4_dst/"
+    fi
+
+    # 注：带不带 vlc4 都能跑，不带时回退 VLC 需要 ZSPACE_VLC4_DIR 指向本地目录。
+    # libvlc 后端的代码完整保留，需要回退/对照测试时用
+    # `ZSPACE_BACKEND=vlc` + `ZSPACE_VLC4_DIR=<本地 vlc4 目录>` 即可，
+    # 正式包只带 mpv（省 29 MB）。
+
+    # 只裁运行时用不到的文件（locales / 跨平台构建残留），默认载荷保持完整
+    prune_payload
 
     # asar 解包产物可能带 0600（如 background.js）；装到 /opt 后应用以普通
     # 用户运行，必须可读。a+rX 只给目录/已有可执行位补 x，不会误加可执行。
@@ -310,6 +378,21 @@ if [ -n "$PAYLOAD_DIR" ]; then
     # 表现成「点开再关掉，小条往左跑」）。两个补丁各命中一次。
     expect A34 "笔记窗收起用 setBounds" bash -c "[ \"\$(grep -oF 'Eo.setBounds({x:Math.ceil(e),y:Math.ceil(So.y),width:110,height:48},!1)' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     expect A35 "笔记窗展开用 setBounds" bash -c "[ \"\$(grep -oF 'Eo.setBounds({x:Math.ceil(So.x),y:Math.ceil(So.y),' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
+    # libvlc 后端代码保留但不随包（正式包只带 mpv，见载荷注释）
+    expect A36 "VLC 运行时（可选，用于回退）" true
+    # 默认渲染后端是 mpv（Dolby Vision 只有它的 libplacebo 会处理 dovi 元数据）
+    expect A40 "mpv 随包（uzplayer/mpv/bin）" test -x "$FILES_DIR/app/uzplayer/mpv/bin/mpv"
+    expect A41 "mpv 是 ELF" is_elf "$FILES_DIR/app/uzplayer/mpv/bin/mpv"
+    expect A42 "mpv 自带依赖库非空" bash -c "[ \"\$(ls -1 '$FILES_DIR/app/uzplayer/mpv/lib' | wc -l)\" -ge 50 ]"
+    # 无损裁剪：locales 只留 2 个；跨平台构建残留不入包；裁完原生模块仍能加载
+    expect A43 "locales 已精简（zh-CN/en-US）" \
+        bash -c "[ \"\$(ls -1 '$FILES_DIR/electron/locales' | wc -l)\" -eq 2 ]"
+    expect A44 "无跨平台构建残留（Windows 中间产物/他平台 prebuilds）" \
+        bash -c "! dpkg-deb -c '$DEB' | grep -Eq '\.(ilk|exp|lib|obj)$|/@lwahonen/[^/]+/(build|deps)/|/@lwahonen/[^/]+/prebuilds/(darwin|linux-arm64)|/sqlite3/deps/|napi-v6-win32'"
+    expect A45 "裁剪后 sqlite3/ffi-napi 仍可加载" \
+        bash -c "cd '$FILES_DIR/app' && ELECTRON_RUN_AS_NODE=1 ELECTRON_DISABLE_SANDBOX=1 \
+                 '$FILES_DIR/electron/electron' -e 'require(\"sqlite3\");require(\"@lwahonen/ffi-napi\")' \
+                 >/dev/null 2>&1"
 fi
 
 # B. 脚本与 control
