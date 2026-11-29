@@ -163,7 +163,9 @@ sudo dpkg -i build/com.zspace.native.spark_2.46.2026101501+native.1-1_amd64.deb
 
 ## 和 Wine 版的关系
 
-| | 本仓库 | zspace-wine |
+Wine 版在独立仓库：[zspace-wine](https://github.com/ja-plus/zspace-wine)。
+
+| | 本仓库 | [zspace-wine](https://github.com/ja-plus/zspace-wine) |
 |---|---|---|
 | 包名 | `com.zspace.native.spark` | `com.zspace.spark` |
 | 运行时 | Electron（Linux 原生） | deepin-wine / wine |
