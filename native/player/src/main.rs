@@ -45,6 +45,7 @@ enum Backend {
 struct SeekStatus {
     seekable: Option<bool>,
     seeking: bool,
+    paused_for_cache: bool,
     seek_seq: u64,
     restart_seq: u64,
     displayed_restart_seq: u64,
@@ -208,11 +209,12 @@ impl Backend {
         match self {
             Backend::Vlc(_) => SeekStatus::default(),
             Backend::Mpv(e) => {
-                let (seekable, seeking, seek_seq, restart_seq, displayed_restart_seq) =
+                let (seekable, seeking, paused_for_cache, seek_seq, restart_seq, displayed_restart_seq) =
                     e.seek_state();
                 SeekStatus {
                     seekable,
                     seeking,
+                    paused_for_cache,
                     seek_seq,
                     restart_seq,
                     displayed_restart_seq,
@@ -1025,6 +1027,20 @@ fn mpv_seek_landed(status: SeekStatus, watch: SeekWatch) -> bool {
         && status.restart_seq > watch.restart_seq
         && status.displayed_restart_seq >= status.restart_seq
         && !status.seeking
+}
+
+fn seek_settled_by_playback(
+    status: SeekStatus,
+    watch: SeekWatch,
+    time_ms: i64,
+    elapsed: Duration,
+) -> bool {
+    if status.seeking || status.paused_for_cache || elapsed < Duration::from_millis(1500) {
+        return false;
+    }
+    let current_s = time_ms as f64 / 1000.0;
+    let moved = (time_ms - watch.before_ms).abs() >= 200;
+    (current_s - watch.target).abs() <= 2.5 || moved
 }
 
 fn set_quality_notice(st: &mut PlayState, success: bool, target: &str) {
@@ -3503,6 +3519,7 @@ fn tick(engine: &mut Backend, st: &mut PlayState, sock: &mut Socket) {
             let landed = engine.is_ended()
                 || if engine.is_mpv() {
                     mpv_seek_landed(status, w)
+                        || seek_settled_by_playback(status, w, time_ms, w.at.elapsed())
                 } else {
                     (restarted && !status.seeking)
                         || (w.at.elapsed() >= Duration::from_millis(600)
@@ -4058,6 +4075,7 @@ mod tests {
         let status = SeekStatus {
             seekable: Some(true),
             seeking: false,
+            paused_for_cache: false,
             seek_seq: 5,
             restart_seq: 9,
             displayed_restart_seq: 8,
@@ -4071,6 +4089,49 @@ mod tests {
         assert!(!mpv_seek_landed(SeekStatus { restart_seq: 8, ..status }, watch));
         assert!(!mpv_seek_landed(SeekStatus { seeking: true, ..displayed }, watch));
         assert!(!mpv_seek_landed(SeekStatus { seek_seq: 4, ..displayed }, watch));
+    }
+
+    #[test]
+    fn mpv_seek_settles_when_restart_event_is_missing_but_playback_continues() {
+        let watch = SeekWatch {
+            target: 25.0,
+            at: Instant::now(),
+            before_ms: 35_000,
+            seek_seq: 8,
+            restart_seq: 12,
+        };
+        let status = SeekStatus {
+            seekable: Some(true),
+            seeking: false,
+            paused_for_cache: false,
+            seek_seq: 8,
+            restart_seq: 12,
+            displayed_restart_seq: 12,
+        };
+        assert!(!seek_settled_by_playback(
+            status,
+            watch,
+            36_000,
+            Duration::from_millis(1499)
+        ));
+        assert!(seek_settled_by_playback(
+            status,
+            watch,
+            36_000,
+            Duration::from_millis(1500)
+        ));
+        assert!(!seek_settled_by_playback(
+            SeekStatus { paused_for_cache: true, ..status },
+            watch,
+            35_000,
+            Duration::from_secs(2)
+        ));
+        assert!(!seek_settled_by_playback(
+            SeekStatus { seeking: true, ..status },
+            watch,
+            35_000,
+            Duration::from_secs(2)
+        ));
     }
 
     #[test]

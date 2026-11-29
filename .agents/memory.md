@@ -3310,3 +3310,28 @@ Bash 调用里。
     删掉软链接且目录只读 → 回退传 app 目录。
 - 影响：未打包（本轮未收到打包指令）。装上含此改动的包后，首次隐藏会写
   `memo.show=false`，之后重启保持隐藏；设置开关与右键菜单同步。
+
+## 2026-11-29 连续左右键 seek 后「正在加载…」不消失
+- 现象：快速连按左右键切换进度时，加载卡片有概率一直显示。复现日志里最后一次
+  `seek → 25.0s` 后没有 `seek 已恢复`，但播放/位置仍在推进。
+- 根因：mpv 的恢复确认只接受「新 seek 事件 + playback-restart + vo-passes 新帧」；
+  连续 seek 会覆盖前一个 watch，最后一条命令可能不产生新的 restart/帧计数，
+  又没有兜底，`seek_loading` 永久为真。
+- 修法：保留新帧快速确认；新增 1.5 秒延迟的位置/播放推进兜底，`seeking` 或
+  `paused-for-cache` 为真时不收起。mpv 新增观察 `paused-for-cache`，避免真正
+  缓冲时误隐藏加载卡片。
+- 验证：`cargo test --release` 59/59；`run_seek.sh` 27/27（新增连续左右键回归）；
+  `run_selftest.sh` 53/53。release 1,553,928 B，SHA256
+  `d5a436617e57103ee40dd145a490ac1b30f60df65c68a5940ea90d9e81bc6fb6`。
+- 影响：改 `native/player/src/{main,mpv}.rs` 与 `selftest/run_seek.sh`；未打包/安装。
+
+## 2026-11-29 打包并安装 native.132（连续 seek 加载提示修复）
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.132-1_amd64.deb`
+  - 大小 **113271552 字节（约 108 MB）**，Installed-Size 397244 KiB，SHA256
+    `11442ecb981b599400c71f40331856a13578330f045a1ce3ac7451246ec203e4`
+  - 构建前最大产物 native.131，无并发构建；按规则清理 BASH_ENV/rm 包装后构建。
+  - 自检 **64 项 PASS / 0 FAIL**；`dpkg-deb -x` 解包比对包内播放器 SHA256
+    `d5a436617e57103ee40dd145a490ac1b30f60df65c68a5940ea90d9e81bc6fb6`，与本机 release 一致。
+- 安装：通过系统授权弹窗执行 `apt install`，从 native.130 升级到 native.132；
+  `dpkg-query` 为 install ok installed，`dpkg -V` 无输出，安装后播放器哈希一致，
+  `/usr/bin/com.zspace.native.spark` 与 desktop 文件均存在。

@@ -33,11 +33,11 @@ cleanup_players() {
   done
 }
 
-echo "== 0/5 构建 =="
+echo "== 0/6 构建 =="
 (cd "$ROOT" && cargo build --release) || { echo "FAIL: 构建失败"; exit 1; }
 [ -f "$MEDIA/multitrack.mkv" ] || { echo "缺样片（先跑 run_selftest.sh）"; exit 1; }
 
-echo "== 1/5 起假主进程 + 播放器 =="
+echo "== 1/6 起假主进程 + 播放器 =="
 cleanup_players
 sleep 0.3
 python3 "$HERE/mock_main.py" --media-dir "$MEDIA" --media multitrack.mkv \
@@ -114,7 +114,7 @@ print((min(xs) + max(xs)) // 2 if xs else -1)
 '
 }
 
-echo "== 2/5 ±10s：本地落位、不发 11/1 =="
+echo "== 2/6 ±10s：本地落位、不发 11/1 =="
 refresh_geometry
 BEFORE=$(grep -ac "seek → " "$OUT/player.log" 2>/dev/null || true)
 xdotool mousemove --sync "$REWIND_X" "$BAR_Y" 2>/dev/null; sleep 0.1
@@ -143,7 +143,76 @@ else
   bad "日志没有前后位置"
 fi
 
-echo "== 3/5 快进 +30s =="
+echo "== 3/6 连续左右键：最后一次 seek 必须收起加载卡片 =="
+refresh_geometry
+KEY_SEEK_BEFORE=$(grep -ac "seek → " "$OUT/player.log" 2>/dev/null || true)
+KEY_RESUME_BEFORE=$(grep -ac "seek 已恢复" "$OUT/player.log" 2>/dev/null || true)
+python3 - <<'PY'
+import ctypes
+import ctypes.util
+import time
+
+x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+xtst = ctypes.CDLL(ctypes.util.find_library("Xtst"))
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+x11.XFlush.argtypes = [ctypes.c_void_p]
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+display = x11.XOpenDisplay(None)
+left = x11.XKeysymToKeycode(display, 0xFF51)
+right = x11.XKeysymToKeycode(display, 0xFF53)
+for i in range(64):
+    key = left if i % 2 == 0 else right
+    xtst.XTestFakeKeyEvent(display, key, 1, 0)
+    xtst.XTestFakeKeyEvent(display, key, 0, 0)
+    x11.XFlush(display)
+    time.sleep(0.025)
+for _ in range(8):
+    xtst.XTestFakeKeyEvent(display, left, 1, 0)
+    xtst.XTestFakeKeyEvent(display, left, 0, 0)
+    x11.XFlush(display)
+    time.sleep(0.025)
+x11.XCloseDisplay(display)
+PY
+sleep 0.2
+KEY_SEEK_AFTER=$(grep -ac "seek → " "$OUT/player.log" 2>/dev/null || true)
+KEY_RESUME_AFTER=$(grep -ac "seek 已恢复" "$OUT/player.log" 2>/dev/null || true)
+if [ "$KEY_SEEK_AFTER" -gt "$KEY_SEEK_BEFORE" ]; then
+  ok "连续左右键触发本地 seek（新增 $((KEY_SEEK_AFTER-KEY_SEEK_BEFORE)) 条）"
+else
+  bad "连续左右键没有触发 seek"
+fi
+for _ in $(seq 1 60); do
+  KEY_RESUME_AFTER=$(grep -ac "seek 已恢复" "$OUT/player.log" 2>/dev/null || true)
+  [ "$KEY_RESUME_AFTER" -gt "$KEY_RESUME_BEFORE" ] && break
+  sleep 0.1
+done
+if [ "$KEY_RESUME_AFTER" -gt "$KEY_RESUME_BEFORE" ]; then
+  ok "连续 seek 后最后一次定位恢复播放"
+else
+  bad "连续 seek 后最后一次定位没有恢复，加载卡片会一直显示"
+fi
+KEY_LAST_SEEK=$(grep -an "seek → " "$OUT/player.log" | tail -1 | cut -d: -f1)
+KEY_LAST_RESUME=$(grep -an "seek 已恢复" "$OUT/player.log" | tail -1 | cut -d: -f1)
+KEY_LAST_CARD=$(grep -an "提示卡片:" "$OUT/player.log" | tail -1 | cut -d: -f1)
+if [ -n "$KEY_LAST_SEEK" ] && [ -n "$KEY_LAST_RESUME" ] && [ -n "$KEY_LAST_CARD" ] \
+  && [ "$KEY_LAST_RESUME" -gt "$KEY_LAST_SEEK" ] \
+  && grep -aq "提示卡片: 隐藏" "$OUT/player.log" \
+  && [ "$(grep -a "提示卡片:" "$OUT/player.log" | tail -1 | grep -ac "隐藏")" -eq 1 ]; then
+  ok "最后一次 seek 之后加载卡片已隐藏"
+else
+  bad "最后一次 seek 之后加载卡片仍未隐藏"
+fi
+if grep -aq "发送 11/1" "$OUT/player.log"; then
+  bad "连续左右键仍然向主进程要新地址"
+else
+  ok "连续左右键全程没有 11/1"
+fi
+
+echo "== 4/6 快进 +30s =="
 refresh_geometry
 FWD_BEFORE=$(grep -ac "seek → " "$OUT/player.log" 2>/dev/null || true)
 xdotool mousemove --sync "$FORWARD_X" "$BAR_Y" 2>/dev/null; sleep 0.1
@@ -161,7 +230,7 @@ else
   ok "快进同样本地落位"
 fi
 
-echo "== 4/5 拖进度条：手柄跟手 + 拖动零 seek + 松手单次定位 =="
+echo "== 5/6 拖进度条：手柄跟手 + 拖动零 seek + 松手单次定位 =="
 refresh_geometry
 BEFORE=$(grep -ac "seek → " "$OUT/player.log" 2>/dev/null || true)
 RESUME_BEFORE=$(grep -ac "seek 已恢复" "$OUT/player.log" 2>/dev/null || true)
@@ -311,7 +380,7 @@ else
   bad "单击进度条误触发了拖动暂停"
 fi
 
-echo "== 5/5 设置面板切换精确定位 =="
+echo "== 6/6 设置面板切换精确定位 =="
 refresh_geometry
 PANEL_X=$((WX + (WW - 720) / 2))
 PANEL_Y=$((WY + (WH - 490) / 2))

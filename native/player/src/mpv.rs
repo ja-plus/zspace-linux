@@ -55,6 +55,7 @@ pub struct Engine {
     /// mpv 是否处于 idle（没有正在播的文件）
     idle: bool,
     seeking: bool,
+    paused_for_cache: bool,
     seekable: Option<bool>,
     seek_seq: u64,
     playback_restart_seq: u64,
@@ -246,7 +247,7 @@ impl Engine {
             sock_path,
             writer: Some(stream),
             reader: Some(BufReader::new(reader_stream)),
-            // 从 100 起：1..=8 被 observe_property 占用，它们的回执也带同号
+            // 从 100 起：observe_property 的 id 被占用，它们的回执也带同号
             // request_id，从 1 开始会让 cmd_sync 把 observe 的回执当成自己的，
             // 于是「命令没到 mpv 也当成成功」（切音轨/切码流的新地址就这样丢了）。
             next_id: 100,
@@ -266,6 +267,7 @@ impl Engine {
             eof: false,
             idle: true,
             seeking: false,
+            paused_for_cache: false,
             seekable: None,
             seek_seq: 0,
             playback_restart_seq: 0,
@@ -304,6 +306,7 @@ impl Engine {
             (8, "idle-active"),
             (9, "seeking"),
             (10, "seekable"),
+            (11, "paused-for-cache"),
         ] {
             eng.send(json!({"command": ["observe_property", id, prop]}));
         }
@@ -471,6 +474,7 @@ impl Engine {
                 "speed" => self.rate = data.as_f64().unwrap_or(1.0),
                 "idle-active" => self.idle = data.as_bool().unwrap_or(false),
                 "seeking" => self.seeking = data.as_bool().unwrap_or(false),
+                "paused-for-cache" => self.paused_for_cache = data.as_bool().unwrap_or(false),
                 "seekable" => self.seekable = data.as_bool(),
                 "track-list" => {
                     if self.loaded_seq == self.media_seq {
@@ -750,12 +754,13 @@ impl Engine {
         self.next_display_query = Instant::now() + interval;
     }
 
-    pub fn seek_state(&mut self) -> (Option<bool>, bool, u64, u64, u64) {
+    pub fn seek_state(&mut self) -> (Option<bool>, bool, bool, u64, u64, u64) {
         self.pump();
         self.poll_display();
         (
             self.seekable,
             self.seeking,
+            self.paused_for_cache,
             self.seek_seq,
             self.playback_restart_seq,
             self.display_watch.displayed_restart_seq,
