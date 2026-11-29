@@ -62,15 +62,17 @@ scripts/build_native_deb.sh --rev N
 ```bash
 cd native/player
 cargo build --release          # 单文件产物，约 1.1 MB
-cargo test --release           # 11 个单测
-bash selftest/run_selftest.sh  # 端到端 52 项，需要 DISPLAY
+cargo test --release           # 58 个单测
+bash selftest/run_selftest.sh  # 端到端 53 项，需要 DISPLAY
 ```
 
 **测试纪律：**
 
-- 跑自测前先 `pgrep -x zspace-player`，有残留就 `kill -9`。
-  残留实例会占着窗口和端口，`xdotool` 会把按键发给旧窗口，
-  表现为"键盘全失效、自测掉到 33/52"的假失败。
+- 跑自测前先 `pgrep -x zspace-player`，再检查
+  `pgrep -f '^<player目录>/target/release/mpv/bin/mpv --idle=yes'`；有残留就清理。
+  残留实例会占着窗口、端口或 PipeWire 音频流，`xdotool` 也可能把按键发给旧窗口。
+- 播放器给 mpv 子进程设置了 Linux `PR_SET_PDEATHSIG`，父进程被强杀时子进程也会退出；
+  自测脚本仍保留启动前清理，兼容旧版本留下的孤儿进程。
 - **所有交互测试必须写在同一次 Bash 调用里。** 工具调用结束会杀掉后台进程，
   "启动播放器 → 下一次调用再点击"必然失败（面板卡住 / 进程消失）。
 - 测试媒体在 `selftest/media/`（gitignore），要更长的片就
