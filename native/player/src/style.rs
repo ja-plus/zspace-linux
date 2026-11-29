@@ -189,11 +189,13 @@ pub fn draw_control_bg(ctx: &Context, w: f64, h: f64) {
 /// 弹层底色：官方 `rgba(0,0,0,0.85)` 落到不透明窗口上，
 /// 按叠在 `#141620` 上预先合成。
 pub fn popup_bg() -> (f64, f64, f64) {
-    (
-        CONTROL_BASE.0 * 0.15,
-        CONTROL_BASE.1 * 0.15,
-        CONTROL_BASE.2 * 0.15,
-    )
+    popup_bg_alpha(0.85)
+}
+
+/// 指定黑色不透明度（0.85 = 官方默认；视频信息面板按用户要求用 0.9）。
+pub fn popup_bg_alpha(alpha: f64) -> (f64, f64, f64) {
+    let k = 1.0 - alpha;
+    (CONTROL_BASE.0 * k, CONTROL_BASE.1 * k, CONTROL_BASE.2 * k)
 }
 
 pub fn rounded_rect(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {    let r = r.min(w / 2.0).min(h / 2.0);
@@ -208,6 +210,17 @@ pub fn rounded_rect(ctx: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {    
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_panel_bg_uses_90_percent_black() {
+        let bg = popup_bg_alpha(0.9);
+        assert!((bg.0 - CONTROL_BASE.0 * 0.1).abs() < 1e-9);
+        assert!((bg.1 - CONTROL_BASE.1 * 0.1).abs() < 1e-9);
+        assert!((bg.2 - CONTROL_BASE.2 * 0.1).abs() < 1e-9);
+        // 默认弹层仍是 0.85
+        let default = popup_bg();
+        assert!((default.0 - CONTROL_BASE.0 * 0.15).abs() < 1e-9);
+    }
 
     #[test]
     fn icons_load() {

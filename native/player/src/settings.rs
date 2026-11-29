@@ -10,6 +10,27 @@
 
 use crate::vlc;
 
+/// 播放引擎里「立即生效」的那部分能力：声道、图像调节。
+///
+/// mpv 与 VLC 回退后端各实现一份。
+pub trait Adjustable {
+    fn set_audio_channel(&mut self, channel: Option<i32>) -> i32;
+    fn set_adjust(&mut self, option: i32, value: f32);
+    fn set_adjust_enabled(&mut self, on: bool);
+}
+
+impl Adjustable for vlc::Engine {
+    fn set_audio_channel(&mut self, channel: Option<i32>) -> i32 {
+        vlc::Engine::set_audio_channel(self, channel)
+    }
+    fn set_adjust(&mut self, option: i32, value: f32) {
+        vlc::Engine::set_adjust(self, option, value)
+    }
+    fn set_adjust_enabled(&mut self, on: bool) {
+        vlc::Engine::set_adjust_enabled(self, on)
+    }
+}
+
 /// 声道下拉项，与面板 `AUDIO_CH` 一一对应。
 pub const AUDIO_CHANNELS: [Option<i32>; 6] = [
     None, // 自动：交回 libvlc
@@ -22,7 +43,7 @@ pub const AUDIO_CHANNELS: [Option<i32>; 6] = [
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// 0 兼容模式 / 1 HDR 模式 / 2 杜比模式（只影响视频输出与硬解，见 README）
+    /// 0 兼容模式 / 1 HDR 模式 / 2 杜比模式（色调映射、峰值检测与细节恢复）
     pub hdr: usize,
     /// 0 硬解码 / 1 软解码
     pub decode: usize,
@@ -35,6 +56,8 @@ pub struct Settings {
     pub adjust: [i32; 4],
     /// 左右箭头快进快退步长（秒）
     pub seek_step: f64,
+    /// 松手后精确到目标帧；默认只落关键帧以尽快恢复播放。
+    pub seek_exact: bool,
     /// 上下箭头音量步长（百分比）
     pub volume_step: i32,
     /// 循环播放（面板 4 项）：0 顺序 · 1 单视频循环 · 2 全部循环 · 3 随机循环
@@ -42,6 +65,13 @@ pub struct Settings {
     /// 连播集数（面板「定时播放 → 按集数」）：
     /// 0 = 关闭（播完当前集停），N = 本段共播 N 集后停，255 = 一直连播
     pub auto_next: u8,
+    /// 快捷键总开关；关闭后只保留窗口管理器提供的基本关闭操作。
+    pub shortcuts_enabled: bool,
+    /// Ctrl+加减号每次调整窗口缩放的比例（%）。
+    pub zoom_step: i32,
+    /// 手动 360° 投影：[航向, 俯仰, 水平视角, 垂直视角]
+    pub spherical_enabled: bool,
+    pub spherical_view: [i32; 4],
 }
 
 impl Default for Settings {
@@ -53,9 +83,14 @@ impl Default for Settings {
             audio_ch: 0,
             adjust: [0; 4],
             seek_step: 10.0,
+            seek_exact: false,
             volume_step: 5,
             loop_mode: 0,
             auto_next: 0,
+            shortcuts_enabled: true,
+            zoom_step: 10,
+            spherical_enabled: false,
+            spherical_view: [0, 0, 90, 90],
         }
     }
 }
@@ -70,7 +105,8 @@ const ADJUST_OPTS: [i32; 4] = [
 
 impl Settings {
     /// 需要以新选项重开媒体才能生效的那几项，拼成 libvlc media options。
-    pub fn media_options(&self) -> Vec<String> {
+    /// `v4` 表示当前运行时是 VLC 4（带 libplacebo 输出）。
+    pub fn media_options(&self, v4: bool) -> Vec<String> {
         let mut out = Vec::new();
         // 硬解显式写 any（等价默认值，但这样「硬解码」才是个真开关），
         // 软解必须 none，否则 VLC 照样会挑硬件解码器。
@@ -82,25 +118,45 @@ impl Settings {
         if self.demux == 1 {
             out.push(":demux=avformat".into());
         }
-        // HDR / 杜比模式：VLC 3 没有 placebo 输出，HDR 无法直通，
-        // 但 GL 输出能保住 10bit 处理链（xv 会掉到 8bit 甚至拒绝 yuv420p10），
-        // 所以这两个模式至少把输出切到 gl，并保持硬件解码路径。
+        // HDR / 杜比模式：VLC 4 的 libplacebo 输出会真的做 HDR→SDR 色调映射
+        // （Dolby Vision P5 的 IPTPQc2 也在这里还原）；VLC 3 只有 gl，
+        // 只能保住 10bit 处理链，颜色照样偏。
         if self.hdr >= 1 {
-            out.push(":vout=gl,any".into());
+            out.push(if v4 { ":vout=libplacebo".into() } else { ":vout=gl,any".into() });
         }
         out
     }
 
+    /// mpv 的媒体级选项。值由 `mpv.rs::open` 在 loadfile 前写入属性。
+    pub fn mpv_options(&self) -> Vec<String> {
+        let mut out = vec![format!(
+            ":mpv-hwdec={}",
+            if self.decode == 1 { "none" } else { "auto-safe" }
+        )];
+        if self.demux == 1 {
+            out.push(":mpv-demuxer=lavf".into());
+        }
+        out.push(":mpv-vo=gpu-next".into());
+        let (tone_mapping, compute_peak, contrast_recovery) = match self.hdr {
+            1 => ("spline", "yes", "0.5"),
+            2 => ("bt.2390", "yes", "1.0"),
+            _ => ("auto", "no", "0"),
+        };
+        out.push(format!(":mpv-tone-mapping={tone_mapping}"));
+        out.push(format!(":mpv-hdr-compute-peak={compute_peak}"));
+        out.push(format!(":mpv-hdr-contrast-recovery={contrast_recovery}"));
+        out
+    }
+
     /// 声道立即生效（不需要重开媒体）。
-    pub fn apply_audio_channel(&self, engine: &vlc::Engine) -> i32 {
+    pub fn apply_audio_channel<E: Adjustable>(&self, engine: &mut E) -> i32 {
         let want = AUDIO_CHANNELS.get(self.audio_ch).copied().flatten();
         engine.set_audio_channel(want)
     }
 
     /// 图像调节立即生效。`adjust` 滤镜必须先 Enable。
-    pub fn apply_adjust(&self, engine: &vlc::Engine) {
+    pub fn apply_adjust<E: Adjustable>(&self, engine: &mut E) {
         let any = self.adjust.iter().any(|v| *v != 0);
-        engine.set_adjust_enabled(any);
         for (i, opt) in ADJUST_OPTS.iter().enumerate() {
             let v = self.adjust[i] as f32;
             match *opt {
@@ -115,6 +171,7 @@ impl Settings {
                 _ => engine.set_adjust(*opt, 1.0 + v / 100.0),
             }
         }
+        engine.set_adjust_enabled(any);
     }
 
     pub fn reset_adjust(&mut self) {
@@ -148,11 +205,11 @@ mod tests {
     #[test]
     fn soft_decode_and_native_demux_map_to_media_options() {
         let mut s = Settings::default();
-        assert_eq!(s.media_options(), vec![":avcodec-hw=any"]);
+        assert_eq!(s.media_options(true), vec![":avcodec-hw=any"]);
         s.decode = 1;
         s.demux = 1;
         assert_eq!(
-            s.media_options(),
+            s.media_options(true),
             vec![":avcodec-hw=none", ":demux=avformat"]
         );
     }
@@ -161,9 +218,52 @@ mod tests {
     fn hdr_and_dolby_switch_video_output() {
         let mut s = Settings::default();
         s.hdr = 1;
-        assert!(s.media_options().contains(&":vout=gl,any".to_string()));
+        // VLC 4：走 libplacebo，才能真正做 HDR/DV 色调映射
+        assert!(s.media_options(true).contains(&":vout=libplacebo".to_string()));
+        // VLC 3：只有 gl，只能保住 10bit 处理链
+        assert!(s.media_options(false).contains(&":vout=gl,any".to_string()));
         s.hdr = 2;
-        assert!(s.media_options().contains(&":vout=gl,any".to_string()));
+        assert!(s.media_options(true).contains(&":vout=libplacebo".to_string()));
+        assert!(s.media_options(false).contains(&":vout=gl,any".to_string()));
+    }
+
+    #[test]
+    fn mpv_options_map_decode_demux_and_hdr_to_real_properties() {
+        let mut s = Settings::default();
+        assert_eq!(
+            s.mpv_options(),
+            vec![
+                ":mpv-hwdec=auto-safe",
+                ":mpv-vo=gpu-next",
+                ":mpv-tone-mapping=auto",
+                ":mpv-hdr-compute-peak=no",
+                ":mpv-hdr-contrast-recovery=0",
+            ]
+        );
+        s.decode = 1;
+        s.demux = 1;
+        s.hdr = 1;
+        assert_eq!(
+            s.mpv_options(),
+            vec![
+                ":mpv-hwdec=none",
+                ":mpv-demuxer=lavf",
+                ":mpv-vo=gpu-next",
+                ":mpv-tone-mapping=spline",
+                ":mpv-hdr-compute-peak=yes",
+                ":mpv-hdr-contrast-recovery=0.5",
+            ]
+        );
+        s.hdr = 2;
+        let dolby = s.mpv_options();
+        assert!(dolby.contains(&":mpv-tone-mapping=bt.2390".to_string()));
+        assert!(dolby.contains(&":mpv-hdr-compute-peak=yes".to_string()));
+        assert!(dolby.contains(&":mpv-hdr-contrast-recovery=1.0".to_string()));
+    }
+
+    #[test]
+    fn seek_defaults_to_keyframe_for_fast_resume() {
+        assert!(!Settings::default().seek_exact);
     }
 
     #[test]
