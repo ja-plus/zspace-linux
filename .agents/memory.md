@@ -3279,3 +3279,34 @@ Bash 调用里。
     `uzplayer/zspace-player` SHA256 `1539dace…ccf5468` 与本机 release 一致。
 - 说明：包体从 120 MB 降到 108 MB，是本轮构建脚本里 locales（只留 zh-CN/en-US）和跨平台构建残留裁剪生效，不是删功能。
 - 未安装、未做安装后真机验收；安装后需完全退出并重新启动应用。
+
+## 2026-11-29 「隐藏悬浮窗」不持久 —— run.sh 传 app 目录触发只读存储
+
+- 现象：快捷笔记右键「隐藏悬浮窗」后，重启客户端悬浮窗又出来；设置里「启用桌面悬浮按钮」
+  仍是开。用户要求这两个状态同步并持久化。
+- 根因不在 memo 逻辑，而在启动器：`run.sh` 把 app 目录当参数传给 electron
+  （`electron /opt/…/files/app`），官方主进程用 `process.argv.length > 1` 判断
+  “从文件管理器右键上传”，于是每次启动都：
+  1) `Add file from context:/opt/…/files/app`，把 app 目录写进 ContextUploaderItems.txt；
+  2) `Set store as read only when context upload` —— Vuex 持久化切成只读，
+     所有个人设置都只活在内存里（`~/.config/zspace/vuex.json` mtime 停在 11-18，
+     里面 `memo.show` 还是 true）。
+  证据：`~/.config/zspace/logs/main.log` 每次启动都有上面两条日志；18:26:36
+  `Handle desktop note action:hide` 之后 vuex.json 没有变化。
+- 官方同步链路本身是通的（读了线上 webclient 才敢下结论）：
+  - 设置页 `/home/notebookSetup/common` 的开关值来自
+    `$ipc.sendSync("MainThreadAction","getPersonalSetting").memo.show`；
+  - 拨开关发 `desktopNoteHandler` `show`/`hide` → 同一个 `ko()`；
+  - 右键隐藏发 `ipcRootEmit hideNotebookMemo`，`$rootEmit` 会转发到 `frm_noteSetting`，
+    设置页监听后把开关置 false；`show` 走 `Mo()` 末尾的 `Io()` 也会落盘。
+  所以只修持久化即可，两边状态自然一致。
+- 修法（只改 `packaging-native/run.sh`）：`electron/resources/app` 存在时
+  **不带 app 目录参数**启动，让 Electron 走 default_app 加载 `resources/app`
+  （与 Windows/macOS 打包版一致，argv 只剩二进制）；软链接缺失/创建失败时回退旧行为。
+- 验证：
+  - 最小 Electron 实测（/tmp 副本，dummy app）：无参数启动 `ARGV` 只有二进制、
+    `app.getAppPath()` = `resources/app`；
+  - run.sh 假树用例：无参 → 空 argv；带文件 → 只有文件；带 ZSPACE_NATIVE_ARGS → 参数在前；
+    删掉软链接且目录只读 → 回退传 app 目录。
+- 影响：未打包（本轮未收到打包指令）。装上含此改动的包后，首次隐藏会写
+  `memo.show=false`，之后重启保持隐藏；设置开关与右键菜单同步。

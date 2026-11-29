@@ -31,8 +31,21 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export no_proxy="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 export NO_PROXY="$no_proxy"
 
-# 默认不要追加 Chromium 开关：应用会把多余命令行参数当成“待上传文件”，
-# 下次启动弹上传框（详见 .agents/memory.md 里 2026-11 的相关记录）。
+# 以“打包应用”的方式启动：不要把 APP_DIR 当参数传给 electron。
+#
+# 官方主进程把 process.argv.length > 1 当作“从文件管理器右键上传文件”，会做两件事：
+#   1) 把 argv[1] 记进 ContextUploaderItems.txt（日志 `Add file from context:…/app`）；
+#   2) 把 Vuex 持久化切成只读（日志 `Set store as read only when context upload`）。
+# 第 2 条会让所有个人设置都不落盘 —— 悬浮窗「隐藏悬浮窗」、同步图标、主题、挂载缓存等
+# 重启即丢（vuex.json 一直停在旧值）。
+#
+# 包内已有 `electron/resources/app -> ../../app` 软链接，Electron 不带参数启动时会
+# 自己加载它（实测 app.getAppPath() 指向 resources/app，process.argv 只剩二进制），
+# 与 Windows/macOS 打包版的运行形态一致。软链接缺失时才回退成显式传目录。
 # 调试时显式开：ZSPACE_NATIVE_ARGS="--remote-debugging-port=9222" run.sh
+# （带任何额外参数都会重新触发上面的只读分支，只影响当次调试。）
 # shellcheck disable=SC2086
+if [ -f "$ELECTRON_DIR/resources/app/package.json" ]; then
+    exec "$ELECTRON_BIN" ${ZSPACE_NATIVE_ARGS:-} "$@"
+fi
 exec "$ELECTRON_BIN" "$APP_DIR" ${ZSPACE_NATIVE_ARGS:-} "$@"
