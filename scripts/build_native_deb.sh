@@ -216,7 +216,8 @@ real_payload() {
     if [ -f "$ROOT/native/patches/patch_app.py" ] && command -v python3 >/dev/null 2>&1; then
         ZS_NODE="$FILES_DIR/electron/electron" \
             python3 "$ROOT/native/patches/patch_app.py" "$FILES_DIR/app" "${so:-}" \
-            "$player" "$sync" "$monitor" "$rclone"
+            "$player" "$sync" "$monitor" "$rclone" \
+            || die "应用载荷补丁失败（patch_app.py 返回非 0）"
     fi
 
     # 包内软链接：Electron 用 resourcesPath/app 解析应用名。
@@ -372,6 +373,11 @@ if [ -n "$PAYLOAD_DIR" ]; then
     expect A31 "字体补丁已打" bash -c "[ \"\$(grep -oF 'zs-fontfix.js' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     # >=1：字体注入和笔记窗的「屏蔽页面右键处理器」都挂 dom-ready，不能假设只有一处
     expect A32 "字体注入挂在 dom-ready" bash -c "[ \"\$(grep -oF '\"dom-ready\"' '$FILES_DIR/app/background.js' | wc -l)\" -ge 1 ]"
+    # 开源提示：渲染进程脚本随包 + background.js 注入了它（NAS 的更新页文案不能改，
+    # 只能在客户端把更新 toast 改写成「此版本为开源实现」）。
+    expect A46 "开源提示脚本随包" test -s "$FILES_DIR/app/zs-open-source-notice.js"
+    expect A47 "开源提示补丁已打" bash -c "[ \"\$(grep -oF 'zs-open-source-notice.js' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
+    expect A48 "开源提示文案在位" grep -qF '此版本为开源实现' "$FILES_DIR/app/zs-open-source-notice.js"
     # 笔记窗：capture 阶段截断页面自己的 contextmenu（否则收起态小条会被页面切成三个图标）
     expect A33 "笔记窗屏蔽页面右键处理器" bash -c "[ \"\$(grep -oF 'e.button&&e.stopPropagation()' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     # 笔记窗收起：尺寸+位置必须一次 setBounds 下发（分两步会被 WM 按旧宽度夹回屏幕内，
