@@ -8,6 +8,7 @@
   4. 选中态按条目的 index 比对（以前拿列表位置比 NAS index，radio 永远不亮）。
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -89,10 +90,12 @@ def main():
         sh("kill", p)
     time.sleep(0.3)
     log_path = OUT / "player.log"
+    ack_mode = os.environ.get("SUB_ACK_MODE", "index")
     mock = subprocess.Popen(
         ["python3", str(ROOT / "selftest/mock_main.py"), "--media-dir", str(MEDIA),
          "--media", "multitrack.mkv", "--sub-count", "14", "--port", str(PORT),
-         "--close-after", "120", "--log", str(OUT / "mock.jsonl")],
+         "--close-after", "120", "--log", str(OUT / "mock.jsonl"),
+         "--subtitle-ack-mode", ack_mode],
         stdout=open(OUT / "mock.out", "w"), stderr=subprocess.STDOUT, env=ENV)
     time.sleep(1.4)
     enc = urllib.parse.quote(json.dumps({"server": {"ip": "127.0.0.1", "port": PORT}},
@@ -116,6 +119,7 @@ def main():
             time.sleep(0.15)
         if rect:
             break
+    time.sleep(0.4)
     sh("import", "-window", "root", str(OUT / "popup-open.png"))
     if rect is None:
         print("FAIL: 找不到 320x360 的弹层窗口")
@@ -133,8 +137,8 @@ def main():
         n = int(m.group(1))
         labels = [s.strip().strip('"') for s in m.group(2).split(", ")]
         print(f"弹层 {n} 项：{labels}")
-        if n == 15:
-            ok(f"弹层列出全部 14 条字幕（+「不显示字幕」共 {n} 项）")
+        if n == 17:
+            ok("弹层列出 14 条外挂字幕、2 条内嵌字幕和「不显示字幕」")
         else:
             bad(f"弹层条数不对：{n}")
         if "外挂字幕" in labels and "英文" in labels and "日语" in labels and "中文" in labels:
@@ -171,14 +175,15 @@ def main():
     sh("convert", str(OUT / "popup-scrolled.png"), "-crop", f"320x360+{popup_x}+{popup_y}",
        "+repage", str(OUT / "popup-scrolled-crop.png"))
 
-    # 滚到底后点最后一行：应当是第 14 行 → NAS index 18（5 + 13）
+    # 滚到底后点第 14 条外挂字幕：NAS index 18。
+    # 17 行滚到底时该行位于弹层局部 y≈237，最后两行才是引擎发现的内嵌轨道。
     rect3 = popup_rect()
     if rect3:
         if rect3 != (popup_x, popup_y):
             print(f"点击前弹层又挪到 {rect3}")
         popup_x, popup_y = rect3
-    print(f"点最后一行：({popup_x + 160},{popup_y + 329})，弹层 {popup_x},{popup_y}")
-    click(popup_x + 160, popup_y + 329, 1.2)
+    print(f"点第 14 条外挂字幕：({popup_x + 160},{popup_y + 237})，弹层 {popup_x},{popup_y}")
+    click(popup_x + 160, popup_y + 237, 9.0 if ack_mode == "drop" else 1.2)
     log = log_path.read_text(errors="replace")
     if "选择字幕 行=14 → NAS index=18" in log:
         ok("点最后一行换算成 NAS index 18")
@@ -195,6 +200,16 @@ def main():
         ok("11/3 回包后真的加载了 index=18 的外挂字幕")
     else:
         bad("回包后没有加载外挂字幕（选了等于没反应）")
+    if ack_mode == "uri":
+        if "TRANSCODE-SUB" in log and "已加载外挂字幕 index=18" in log:
+            ok("11/3 带新地址时保留 NAS 列表并重新加载 index=18")
+        else:
+            bad("11/3 带新地址时丢失了 NAS 字幕状态")
+    elif ack_mode == "drop":
+        if "等待 11/3 超时，回退本地切字幕" in log and "已加载外挂字幕 index=18" in log:
+            ok("11/3 超时后按 NAS index=18 本地回退")
+        else:
+            bad("11/3 超时回退仍把 NAS index 当轨道序号")
 
     print(f"\n证据：{OUT}")
     print(f"{PASS} 通过 / {FAIL} 失败")

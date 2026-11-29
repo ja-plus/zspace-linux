@@ -139,7 +139,9 @@ def main():
     log = open(log_path, encoding="utf-8", errors="replace").read() if os.path.exists(log_path) else ""
     check("日志: 收到 playList", "收到播放列表: 1 项" in log)
     check("日志: seek 走本地并记录前后位置",
-          "seek → " in log and "（本地，跳前 " in log and "本地 seek 没落到" not in log)
+          "seek → " in log
+          and ("（本地关键帧，跳前 " in log or "（本地，跳前 " in log)
+          and "本地 seek 没落到" not in log)
     check("日志: 发送 6/1 并收到 6/3", "发送 6/1 请求切换音轨" in log and "收到 6/3 音轨切换结果" in log)
     check("日志: 发送 11/2 并收到字幕结果", "发送 11/2 请求切换字幕" in log and "收到 11/3 字幕结果" in log)
     check("日志: 12/x 三条消息", all(k in log for k in ["收到剧集列表 12/1: 2 项", "收到字幕列表 12/2: 1 项", "收到合集信息 12/3"]))
@@ -156,6 +158,17 @@ def main():
           and any(p.endswith("sub-search.srt") for p in transcode_paths),
           f"paths={transcode_paths}")
     check("日志: 倍速", "倍速 → 1.25x" in log)
+    rate_path = os.path.join(out, "rate.json")
+    if os.path.exists(rate_path):
+        rate = json.load(open(rate_path, encoding="utf-8"))
+        if rate.get("backend") == "mpv":
+            check("倍速实际生效（mpv speed 属性）",
+                  abs(rate.get("before", 0) - 1.0) < 0.01 and abs(rate.get("after", 0) - 1.25) < 0.01,
+                  f"rate={rate}")
+        else:
+            check("倍速实际生效（VLC 无 IPC，跳过属性断言）", True, f"rate={rate}")
+    else:
+        check("倍速实际生效（mpv speed 属性）", False, "缺少 rate.json")
     check("日志: 暂停/继续", log.count("暂停状态切换") >= 2, f"count={log.count('暂停状态切换')}")
 
     win = parse_xwininfo(os.path.join(out, "window-info.txt"))

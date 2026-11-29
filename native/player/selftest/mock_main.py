@@ -128,6 +128,9 @@ class ControlHandler(socketserver.BaseRequestHandler):
             "audio": 0, "sub": 0,
             "seek_requests": [], "audio_requests": [], "subtitle_requests": [],
             "episode_requests": [], "local_subtitle_requests": [],
+            "nas_subtitle_requests": [], "search_requests": [],
+            "subtitle_file_requests": [], "subtitle_downloads": [],
+            "subtitle_deletes": [], "skip_settings": [], "subtitle_refreshes": [],
             "quality_requests": [],
         }
         stop = threading.Event()
@@ -186,6 +189,7 @@ class ControlHandler(socketserver.BaseRequestHandler):
                         index = int(msg.get("result") or 0)
                         state["audio_requests"].append(index)
                         state["audio"] = index
+                        state["sub"] = msg.get("subtitle", state["sub"])
                         item = self.server.item(
                             token="TRANSCODE-AUDIO",
                             seek=float(msg.get("seek") or 0),
@@ -197,8 +201,17 @@ class ControlHandler(socketserver.BaseRequestHandler):
                         sidx = msg.get("subtitle_index")
                         state["subtitle_requests"].append(sidx)
                         state["sub"] = sidx
-                        reply({"f_type": "11", "s_type": "3", "code": 200,
-                               "subtitle_index": sidx})
+                        if self.server.subtitle_ack_mode == "uri":
+                            item = self.server.item(
+                                token="TRANSCODE-SUB",
+                                seek=float(state["progress"][-1]) if state["progress"] else 0.0,
+                                audio_index=state["audio"], subtitle_index=sidx,
+                            )
+                            item.pop("subtitle_list", None)
+                            reply({"f_type": "11", "s_type": "3", "code": 200, **item})
+                        elif self.server.subtitle_ack_mode != "drop":
+                            reply({"f_type": "11", "s_type": "3", "code": 200,
+                                   "subtitle_index": sidx})
                     elif ft == 3 and sty == 1:
                         # 选剧集：按 info(file_path) 找目标集，回 3/2 新地址。
                         info = msg.get("info") or msg.get("encrypted_path")
@@ -217,10 +230,45 @@ class ControlHandler(socketserver.BaseRequestHandler):
                         reply({"f_type": "10", "s_type": "1", "code": 200,
                                "subtitle_list": self.server.local_subtitles(),
                                "subtitle_index": 6})
+                    elif ft == 10 and sty == 2:
+                        # NAS 字幕：真实主进程按 file_path 上传后回 10/2。
+                        state["nas_subtitle_requests"].append(msg.get("file_path"))
+                        reply({"f_type": "10", "s_type": "2", "code": 200,
+                               "subtitle_list": self.server.local_subtitles(),
+                               "subtitle_index": 6})
+                    elif ft == 9 and sty == 1:
+                        state["search_requests"].append(msg.get("info"))
+                        reply({"f_type": "9", "s_type": "1", "code": 200,
+                               "info_list": self.server.search_results(msg.get("info", ""))})
+                    elif ft == 9 and sty == 2:
+                        state["subtitle_file_requests"].append(msg.get("sub_id"))
+                        reply({"f_type": "9", "s_type": "2", "code": 200,
+                               "info_list": self.server.subtitle_files(msg.get("sub_id", ""))})
+                    elif ft == 9 and sty == 3:
+                        state["subtitle_downloads"].append(msg)
+                        reply(self.server.online_sub_msg())
+                    elif ft == 9 and sty == 4:
+                        state["subtitle_deletes"].append(msg)
+                        self.server.deleted_subtitles.add(msg.get("path") or msg.get("url"))
+                        reply({"f_type": "9", "s_type": "4", "code": 200, "message": "ok"})
+                    elif ft == 12 and sty == 0:
+                        state["skip_settings"].append(msg)
+                        reply({"f_type": "12", "s_type": "0", "code": 200, "message": "ok"})
+                        reply({"f_type": "12", "s_type": "4", "code": 200,
+                               "collection_id": msg.get("collection_id"),
+                               "previous": msg.get("previous", 0),
+                               "start": msg.get("start", 0),
+                               "end": msg.get("end", 0),
+                               "preview": msg.get("preview", 0)})
+                    elif ft == 12 and sty == 2:
+                        state["subtitle_refreshes"].append(msg)
+                        reply(self.server.subtitle_msg())
                     elif ft == 7 and sty == 1:
                         # 切码流：按 result 返回新地址 + 新 format_index。
                         index = int(msg.get("result") or 0)
                         state["quality_requests"].append(index)
+                        if self.server.quality_delay > 0:
+                            time.sleep(self.server.quality_delay)
                         item = self.server.item(
                             token="QUALITY",
                             seek=float(msg.get("seek") or 0),
@@ -266,18 +314,32 @@ class ControlHandler(socketserver.BaseRequestHandler):
         reply(self.server.format_list_msg())        # 7/5
         reply(self.server.audio_ack_msg())          # 6/3（无 uri）
         reply(self.server.skip_ack_msg())           # 12/0
-        reply(self.server.online_sub_msg())         # 9/3（带 subtitle_list/index）
-        time.sleep(1.5)
-        reply(self.server.subtitle_msg())
+        if not self.server.embedded_only:
+            reply(self.server.online_sub_msg())     # 9/3（带 subtitle_list/index）
+            time.sleep(1.5)
+            reply(self.server.subtitle_msg())
 
         deadline = time.time() + self.server.close_after
         error_at = getattr(self.server, "error_after", 0.0)
         error_sent = False
+        region_at = getattr(self.server, "region_refresh_at", 0.0)
+        region_sent = False
         started = time.time()
         while time.time() < deadline and not stop.is_set():
             time.sleep(0.2)
             if state["closed"]:
                 break
+            if region_at > 0 and not region_sent and time.time() - started >= region_at:
+                region_sent = True
+                reply({"server": {"ip": "127.0.0.1", "port": self.server.port},
+                       "f_type": 100, "s_type": 0, "code": 200,
+                       "apiHost": f"http://127.0.0.1:{self.server.http_port}",
+                       "cookie": {"region": "UK"}})
+                item = self.server.item(token="REGION-REFRESH", seek=0.0,
+                                        audio_index=0, subtitle_index=-1)
+                item.pop("subtitle_list", None)
+                reply({"server": {"ip": "127.0.0.1", "port": self.server.port},
+                       "f_type": 5, "s_type": 5, "code": 200, "playList": [item]})
             if error_at > 0 and not error_sent and time.time() - started >= error_at:
                 error_sent = True
                 reply({"server": {"ip": "127.0.0.1", "port": self.server.port},
@@ -333,8 +395,8 @@ def build_item(port, http_port, media_dir, name, token="TESTSECRET", seek=0.0,
     }
 
 
-def build_playlist(port, http_port, media_dir, name):
-    item = build_item(port, http_port, media_dir, name)
+def build_playlist(port, http_port, media_dir, name, audio_index=0):
+    item = build_item(port, http_port, media_dir, name, audio_index=audio_index)
     return {
         "server": {"ip": "127.0.0.1", "port": port},
         "playList": [item],
@@ -358,6 +420,8 @@ def main():
     parser.add_argument("--media", required=True)
     parser.add_argument("--sub-count", type=int, default=1,
                         help="12/2 下发多少条字幕（每条带 tags.language，用于测滚动与语言名）")
+    parser.add_argument("--nas-language", default=None,
+                        help="覆盖第一条 NAS 字幕语言，便于测试与内嵌轨不重名的删除入口")
     parser.add_argument("--port", type=int, default=13612)
     parser.add_argument("--http-port", type=int, default=0)
     parser.add_argument("--close-after", type=float, default=22.0)
@@ -368,6 +432,16 @@ def main():
                         help="12/3 collectionInfo.skip.end（秒），用于片尾提示")
     parser.add_argument("--error-after", type=float, default=0.0,
                         help="N 秒后下发 8/1 播放错误，用于错误页")
+    parser.add_argument("--quality-delay", type=float, default=0.0,
+                        help="7/1 之后延迟 N 秒回 7/3，用于观察画质切换提示")
+    parser.add_argument("--initial-audio-index", type=int, default=0,
+                        help="播放列表初始音轨序号，可注入越界历史值")
+    parser.add_argument("--region-refresh-at", type=float, default=0.0,
+                        help="N 秒后模拟区域切换重发同一影片并重置音轨/字幕索引")
+    parser.add_argument("--embedded-only", action="store_true",
+                        help="不下发 9/3/12/2 外挂字幕，保留播放列表里的内嵌字幕")
+    parser.add_argument("--subtitle-ack-mode", choices=["index", "uri", "drop"], default="index",
+                        help="11/2 回包方式：只回索引、重出地址、不回包")
     args = parser.parse_args()
     LOG_PATH = args.log
     if LOG_PATH and os.path.exists(LOG_PATH):
@@ -382,10 +456,17 @@ def main():
     srv.http_port = httpd.server_address[1]
     srv.close_after = args.close_after
     srv.error_after = args.error_after
+    srv.quality_delay = args.quality_delay
+    srv.region_refresh_at = args.region_refresh_at
+    srv.embedded_only = args.embedded_only
+    srv.subtitle_ack_mode = args.subtitle_ack_mode
     srv.item = lambda **kw: build_item(
         args.port, httpd.server_address[1], args.media_dir, args.media, **kw
     )
-    srv.playlist = lambda: build_playlist(args.port, httpd.server_address[1], args.media_dir, args.media)
+    srv.playlist = lambda: build_playlist(
+        args.port, httpd.server_address[1], args.media_dir, args.media,
+        audio_index=args.initial_audio_index,
+    )
     episodes = build_episodes(args.port, httpd.server_address[1], args.media_dir, args.media)
     srv.episodes = lambda: episodes
     srv.episode_by_path = lambda info: next(
@@ -413,7 +494,7 @@ def main():
         n = max(1, args.sub_count)
         out = []
         for k in range(n):
-            lang = LANG_POOL[k % len(LANG_POOL)]
+            lang = args.nas_language if k == 0 and args.nas_language else LANG_POOL[k % len(LANG_POOL)]
             item = {
                 "index": 5 + k, "codec_name": "subrip", "codec_type": "subtitle",
                 "tags": {"language": lang},
@@ -427,11 +508,14 @@ def main():
             out.append(item)
         return out
 
+    srv.deleted_subtitles = set()
     srv.subtitle_msg = lambda: {
         "server": {"ip": "127.0.0.1", "port": args.port},
         "f_type": "12", "s_type": "2", "code": 200,
         "file_path": "/video/" + args.media,
-        "subtitleList": many_subs(),
+        "subtitleList": [item for item in many_subs()
+                         if item.get("path") not in srv.deleted_subtitles
+                         and item.get("url") not in srv.deleted_subtitles],
         "subtitle_index": 5,
     }
     srv.local_subtitles = lambda: [{
@@ -464,6 +548,24 @@ def main():
         "server": {"ip": "127.0.0.1", "port": args.port},
         "f_type": "12", "s_type": "0", "code": 200, "message": "ok",
     }
+    srv.search_results = lambda q: [
+        {"sub_id": "1001", "title": f"{q} 中文字幕", "language": "chi", "year": "2026"},
+        {"sub_id": "1002", "title": f"{q} English", "language": "eng", "year": "2025"},
+    ]
+    srv.subtitle_files = lambda sid: [
+        {
+            "sub_id": sid,
+            "file_name": f"{sid}.chs.srt",
+            "language": "chi",
+            "download_url": "http://127.0.0.1/sub/chs.srt",
+        },
+        {
+            "sub_id": sid,
+            "file_name": f"{sid}.eng.srt",
+            "language": "eng",
+            "download_url": "http://127.0.0.1/sub/eng.srt",
+        },
+    ]
     srv.online_sub_msg = lambda: {
         "server": {"ip": "127.0.0.1", "port": args.port},
         "f_type": "9", "s_type": "3", "code": 200,

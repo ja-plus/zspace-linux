@@ -12,11 +12,8 @@ native/work/
 native/libzrpc/target/
 native/player/target/
 native/player/selftest/media/
-native/player/selftest/out/
-native/player/selftest/out-settings/
-native/player/selftest/out-continuity/
-native/player/selftest/out-seek/
-native/player/selftest/out-vout/
+# 自测输出目录（out / out-settings / out-seek / out-popup …）
+native/player/selftest/out*/
 
 # 临时与中间产物
 *.part

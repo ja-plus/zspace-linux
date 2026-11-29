@@ -25,6 +25,13 @@ PASS=0
 FAIL=0
 ok()  { PASS=$((PASS+1)); echo "[PASS] $1"; }
 bad() { FAIL=$((FAIL+1)); echo "[FAIL] $1"; }
+cleanup_players() {
+  for pid in $(pgrep -x zspace-player 2>/dev/null); do kill "$pid" 2>/dev/null; done
+  for pid in $(pgrep -f "^$ROOT/target/release/mpv/bin/mpv --idle=yes" 2>/dev/null); do
+    kill "$pid" 2>/dev/null
+  done
+}
+trap 'kill ${MOCK_PID:-} 2>/dev/null; cleanup_players' EXIT
 
 echo "== 0/4 构建 =="
 (cd "$ROOT" && cargo build --release) || { echo "FAIL: 构建失败"; exit 1; }
@@ -40,7 +47,7 @@ for f in short1 ep2; do
   fi
 done
 
-for pid in $(pgrep -x zspace-player 2>/dev/null); do kill "$pid" 2>/dev/null; done
+cleanup_players
 sleep 0.3
 
 # 起一轮：给定 mock 的 media，返回后由调用方等待断言
@@ -75,6 +82,7 @@ PY
     awk -F= '/^X=/{x=$2} /^Y=/{y=$2} /^WIDTH=/{w=$2} /^HEIGHT=/{h=$2} END{print x, y, w, h}')
   GEAR_X=$((WX + WW - 140)); GEAR_Y=$((WY + WH - 31))
   PX=$((WX + (WW - 720) / 2)); PY=$((WY + (WH - 490) / 2))
+  GROUP_Y=(95 128 161 194 226 259 292 325 357 390 423)
 }
 
 click () { xdotool mousemove "$1" "$2" 2>/dev/null; sleep 0.12; xdotool click 1 2>/dev/null; sleep "${3:-0.4}"; }
@@ -92,7 +100,7 @@ CUR_LOG="$OUT/player-ep-count.log"
 CUR_MOCK="$OUT/mock-ep-count.jsonl"
 click "$GEAR_X" "$GEAR_Y" 0.7
 # 左栏第 9 项「定时播放」→ 右栏「播放2集」（第 2 格）
-click $((PX + 80)) $((PY + 455)) 0.5
+click $((PX + 80)) $((PY + GROUP_Y[8])) 0.5
 click $((PX + 467)) $((PY + 186)) 0.6
 grep -aq "连播：本段共播 2 集后停" "$CUR_LOG" && ok "「播放2集」写入设置" || bad "「播放2集」没有写进设置"
 
@@ -120,7 +128,7 @@ CUR_LOG="$OUT/player-single-loop.log"
 CUR_MOCK="$OUT/mock-single-loop.jsonl"
 click "$GEAR_X" "$GEAR_Y" 0.7
 # 左栏第 8 项「循环播放」→「单视频循环」第 2 行
-click $((PX + 80)) $((PY + 410)) 0.5
+click $((PX + 80)) $((PY + GROUP_Y[7])) 0.5
 click $((PX + 400)) $((PY + 230)) 0.6
 grep -aq "循环播放：单视频循环" "$CUR_LOG" && ok "「单视频循环」写入设置" || bad "「单视频循环」没有写进设置"
 if wait_log "循环播放：单视频循环，回到开头" 25; then
@@ -140,7 +148,7 @@ start_round short1.mkv "$((PORT + 4))" all-loop || exit 1
 CUR_LOG="$OUT/player-all-loop.log"
 CUR_MOCK="$OUT/mock-all-loop.jsonl"
 click "$GEAR_X" "$GEAR_Y" 0.7
-click $((PX + 80)) $((PY + 410)) 0.5
+click $((PX + 80)) $((PY + GROUP_Y[7])) 0.5
 # 「全部循环」是第 3 行：顺序 1 行 63、单视频 1 行 63 → 第三行 y≈281
 click $((PX + 400)) $((PY + 290)) 0.6
 grep -aq "循环播放：全部循环" "$CUR_LOG" && ok "「全部循环」写入设置" || bad "「全部循环」没有写进设置"
