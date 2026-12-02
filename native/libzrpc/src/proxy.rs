@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -42,8 +42,29 @@ fn active() -> &'static Mutex<(usize, usize)> {
     ACTIVE.get_or_init(|| Mutex::new((0, 0)))
 }
 
+/// True once any local connection has been proxied since the services started.
+///
+/// The desktop UI polls `getProxyStatus` between requests; reporting the route
+/// only while a socket happens to be open makes it fall back to the error state
+/// ("同局域网连接异常"). A route that has carried traffic is established, so keep
+/// reporting it until `stop_all`.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
 pub fn active_counts() -> (usize, usize) {
     *active().lock().unwrap()
+}
+
+pub fn seen() -> bool {
+    SEEN.load(Ordering::Relaxed)
+}
+
+pub fn reset_seen() {
+    SEEN.store(false, Ordering::Relaxed);
+}
+
+/// True while any local proxy listener is registered.
+pub fn any_running() -> bool {
+    !proxies().lock().unwrap().is_empty()
 }
 
 struct ConnGuard {
@@ -58,6 +79,7 @@ impl ConnGuard {
         } else {
             a.0 += 1;
         }
+        SEEN.store(true, Ordering::Relaxed);
         Self { remote }
     }
 }
@@ -193,6 +215,86 @@ pub fn start_tunnel(local_port: u16, params: crate::relay::ConnectParams) -> std
     crate::ffi::log(&format!(
         "tunnel listening 127.0.0.1:{local_port} -> nas {nas_id:?}"
     ));
+    Ok(())
+}
+
+/// Transparent TCP proxy for non-HTTP NAS services (Syncthing BEP on 22000,
+/// MinIO/S3 on 9001, ...). The HTTP forwarder must not be used there: it
+/// injects `webagent`/`rnd` query params, which break BEP framing and S3
+/// signatures. Bytes are relayed unchanged in both directions.
+pub fn start_tcp(local_port: u16, target: String) -> std::io::Result<()> {
+    stop(local_port);
+    let listener = bind_reuse_retry(local_port)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let log_target = target.clone();
+    let thread = std::thread::spawn(move || loop {
+        if stop2.load(Ordering::Relaxed) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let _g = ConnGuard::new(false);
+                    let _ = pipe_tcp(stream, &target);
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => break,
+        }
+    });
+    proxies().lock().unwrap().insert(local_port, Proxy { stop, thread: Some(thread) });
+    crate::ffi::log(&format!(
+        "tcp proxy listening 127.0.0.1:{local_port} -> {log_target}"
+    ));
+    Ok(())
+}
+
+fn pipe_tcp(local: TcpStream, target: &str) -> std::io::Result<()> {
+    let addr = target
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::other("bad target"))?;
+    let upstream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    let _ = upstream.set_nodelay(true);
+    let mut up_read = upstream.try_clone()?;
+    let mut up_write = upstream;
+    let mut local_read = local.try_clone()?;
+    let mut local_write = local;
+
+    let writer = std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match local_read.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if up_write.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = up_write.shutdown(std::net::Shutdown::Write);
+    });
+
+    let mut buf = [0u8; 16384];
+    loop {
+        match up_read.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if local_write.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = local_write.shutdown(std::net::Shutdown::Both);
+    let _ = writer.join();
     Ok(())
 }
 
@@ -482,6 +584,32 @@ mod tests {
 
         stop(lport);
         let _ = uh.join();
+    }
+
+    /// Non-HTTP NAS services (Syncthing BEP 22000 / MinIO 9001) must be relayed
+    /// byte-for-byte: the web proxy's query injection would corrupt them.
+    #[test]
+    fn tcp_proxy_is_transparent() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uport = upstream.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = upstream.accept() {
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"\x00\x01\x02\x03");
+                s.write_all(b"\xff\xfe\xfd\xfc").unwrap();
+            }
+        });
+        let lport = free_port();
+        start_tcp(lport, format!("127.0.0.1:{uport}")).unwrap();
+        let mut cli = TcpStream::connect(("127.0.0.1", lport)).unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        cli.write_all(b"\x00\x01\x02\x03").unwrap();
+        let mut buf = [0u8; 4];
+        cli.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"\xff\xfe\xfd\xfc");
+        stop(lport);
+        let _ = srv.join();
     }
 
     /// Read an HTTP head byte-by-byte until CRLFCRLF.

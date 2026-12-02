@@ -17,10 +17,14 @@
 {"code":200,"data":{"conn_type":"tunnel","connected":true,"local_network":false,"nas_id":"ZPROBE"},"msg":"success"}
 ```
 本实现：同构；`conn_type` 取 `none` / `direct`（局域网）/ `tunnel`（中继），
-**删除了此前自造的 `online` 字段**（官方没有）。`connected` 按真实活动连接计数，
-不是“本地监听已启动”。
+**删除了此前自造的 `online` 字段**（官方没有）。`connected` 反映真实代理连接：
+首次连接后保持到 `stop_all_service`（客户端顶层状态在两次请求之间轮询，
+若只在活动 socket 期间上报，UI 会显示「同局域网连接异常」）。
+`nas_id` 在服务启动后恒返回已配置的 NAS；`local_network` 在 LAN 直连服务运行期间为真。
 
-未实测：LAN `direct` 分支（静态字符串含 `direct`，未在真机抓到活动 LAN 连接）。
+已实测（2026-12-02，真实 NAS 同网段）：LAN `direct` 分支可用，
+`start_service` → `http://<nas>:5055`，经本地代理取 `/home/static/version` 返回 200；
+客户端顶部提示为「同局域网连接」。
 
 ## detect_nas
 

@@ -1281,8 +1281,11 @@ mod tests {
         let local_port = probe.local_addr().unwrap().port();
         drop(probe);
 
+        // connect_mode=1 is the official ForceExternal path: it must bypass LAN
+        // discovery so this test stays deterministic even on a network where a
+        // real NAS answers the discovery broadcast.
         let cfg = format!(
-            r#"{{"local_port":{local_port},"remote_port":5055,"type":1,"nas_id":"NAS-TEST"}}"#
+            r#"{{"local_port":{local_port},"remote_port":5055,"type":1,"nas_id":"NAS-TEST","connect_mode":1}}"#
         );
         let k = crypto::derive_key_js();
         let ct = crypto::encrypt_gcm_no_tag(&k.key, &k.iv, cfg.as_bytes());

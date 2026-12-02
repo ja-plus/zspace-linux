@@ -3,12 +3,16 @@
 //! Recovered protocol (REPORT Phase 0, mac `discover_session::boardcast` ->
 //! `discover_utils::make_discover_request` -> `make_cipher_key` + `aes::encrypt`
 //! -> `udp_socket::broadcast`):
-//!   request  = hex( AES-256-GCM( JSON {"key":"tdxnassearch"} ) )
-//!   response = hex( AES-256-GCM( JSON {id/nas_id, ip, hostname, ...} ) )
+//!   request  = AES-256-GCM( JSON {"key":"tdxnassearch"} )            (raw bytes)
+//!   response = AES-256-GCM( JSON {id/nas_id, ip, hostname, ...} )    (raw bytes)
 //!   key/iv   = MT19937(4728423) derivation (same as JS service-config).
 //!
-//! NOTE: wire framing is inferred from static analysis; real-NAS interop is
-//! confirmed by packet capture (task #12) before M4.
+//! Verified against a real Z2Pro (2026-12-02): the request must be sent as the
+//! **raw ciphertext**, not hex — a hex string is silently ignored by the NAS.
+//! The NAS answers from its own address on port 5577, which is enough to learn
+//! its LAN IP; the reply body is encrypted with a device-side key we cannot
+//! reproduce, so responders whose payload does not decrypt are still recorded
+//! (with an empty `nas_id`) so `start_service` can fall back to the source IP.
 
 use std::net::UdpSocket;
 use std::sync::{Mutex, OnceLock};
@@ -31,24 +35,49 @@ fn cache() -> &'static Mutex<Vec<Device>> {
 pub fn remember(devices: &[Device]) {
     let mut c = cache().lock().unwrap();
     for d in devices {
-        if !c.iter().any(|x| x.nas_id == d.nas_id) {
+        // Anonymous responders (payload not decodable) have no nas_id — key
+        // those by address so repeated broadcasts do not pile up.
+        let dup = if d.nas_id.is_empty() {
+            c.iter().any(|x| x.ip == d.ip)
+        } else {
+            c.iter().any(|x| x.nas_id == d.nas_id)
+        };
+        if !dup {
             c.push(d.clone());
         }
     }
 }
 
-/// Resolve a nas_id to an IP. A nas_id that already looks like an IP is returned
-/// as-is (the JS sometimes passes the IP in the nas_id field).
-pub fn lookup_ip(nas_id: &str) -> Option<String> {
+/// Pick a LAN candidate for `nas_id`: an exact identity match when the reply
+/// could be decrypted, otherwise the single anonymous responder.
+///
+/// The NAS answers discovery from the address its LAN interface uses, so the
+/// source IP is the connection target. When several anonymous devices answer we
+/// cannot tell which one is ours and return `None` (the caller keeps the relay
+/// tunnel rather than proxying to a stranger's NAS). A nas_id that already looks
+/// like an IP (IP-direct login) is returned as-is.
+pub fn candidate_ip(nas_id: &str) -> Option<String> {
+    candidate_in(&cache().lock().unwrap(), nas_id)
+}
+
+fn candidate_in(devices: &[Device], nas_id: &str) -> Option<String> {
     if nas_id.contains('.') || nas_id.contains(':') {
         return Some(nas_id.to_string());
     }
-    cache()
-        .lock()
-        .unwrap()
+    if let Some(d) = devices
         .iter()
-        .find(|d| d.nas_id == nas_id)
-        .map(|d| d.ip.clone())
+        .find(|d| d.nas_id == nas_id && !d.ip.is_empty())
+    {
+        return Some(d.ip.clone());
+    }
+    let mut anonymous = devices
+        .iter()
+        .filter(|d| d.nas_id.is_empty() && !d.ip.is_empty());
+    let first = anonymous.next()?;
+    if anonymous.next().is_some() {
+        return None;
+    }
+    Some(first.ip.clone())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,18 +88,22 @@ pub struct Device {
     pub port: u16,
 }
 
-/// Build the hex-encoded, AES-256-GCM-encrypted discovery request.
-pub fn make_request() -> String {
+/// Build the AES-256-GCM discovery request. The wire carries the raw
+/// ciphertext (tag appended); a hex-encoded body is ignored by the real NAS.
+pub fn make_request() -> Vec<u8> {
     let key = crypto::derive_key_js();
     let payload = json!({ "key": DISCOVERY_MAGIC }).to_string();
-    let ct = crypto::encrypt_gcm(&key, payload.as_bytes());
-    crypto::to_hex(&ct)
+    crypto::encrypt_gcm(&key, payload.as_bytes())
 }
 
-/// Parse a hex-encoded, encrypted discovery response into a Device.
-pub fn parse_response(hex_payload: &str) -> Option<Device> {
+/// Parse a discovery datagram. Accepts raw ciphertext (what real hardware
+/// sends) and, for compatibility with earlier notes, a hex-encoded body.
+pub fn parse_response(payload: &[u8]) -> Option<Device> {
     let key = crypto::derive_key_js();
-    let ct = hex::decode(hex_payload.trim()).ok()?;
+    let ct = match hex::decode(String::from_utf8_lossy(payload).trim()) {
+        Ok(v) => v,
+        Err(_) => payload.to_vec(),
+    };
     let pt = crypto::decrypt_gcm(&key, &ct).ok()?;
     let v: Value = serde_json::from_slice(&pt).ok()?;
     let nas_id = v
@@ -89,7 +122,7 @@ pub fn parse_response(hex_payload: &str) -> Option<Device> {
 }
 
 /// Encode a Device into an encrypted response (used by tests / mock NAS).
-pub fn make_response(d: &Device) -> String {
+pub fn make_response(d: &Device) -> Vec<u8> {
     let key = crypto::derive_key_js();
     let payload = json!({
         "key": DISCOVERY_MAGIC,
@@ -100,17 +133,20 @@ pub fn make_response(d: &Device) -> String {
         "port": d.port,
     })
     .to_string();
-    let ct = crypto::encrypt_gcm(&key, payload.as_bytes());
-    crypto::to_hex(&ct)
+    crypto::encrypt_gcm(&key, payload.as_bytes())
 }
 
 /// Broadcast a discovery request and collect responses until `timeout`.
+///
+/// A responder whose payload does not decrypt is still recorded with its source
+/// address (empty nas_id): the NAS answers from the LAN address we need, and the
+/// body is encrypted with a key we cannot derive.
 pub fn discover(timeout: Duration) -> std::io::Result<Vec<Device>> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_broadcast(true)?;
     sock.set_read_timeout(Some(Duration::from_millis(200)))?;
     let req = make_request();
-    sock.send_to(req.as_bytes(), ("255.255.255.255", DISCOVERY_PORT))?;
+    sock.send_to(&req, ("255.255.255.255", DISCOVERY_PORT))?;
 
     let mut devices: Vec<Device> = Vec::new();
     let deadline = Instant::now() + timeout;
@@ -118,15 +154,22 @@ pub fn discover(timeout: Duration) -> std::io::Result<Vec<Device>> {
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, addr)) => {
-                if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-                    if let Some(mut d) = parse_response(s) {
-                        if d.ip.is_empty() {
-                            d.ip = addr.ip().to_string();
-                        }
-                        if !devices.iter().any(|x| x.nas_id == d.nas_id) {
-                            devices.push(d);
-                        }
-                    }
+                let mut d = parse_response(&buf[..n]).unwrap_or_else(|| Device {
+                    nas_id: String::new(),
+                    ip: addr.ip().to_string(),
+                    hostname: String::new(),
+                    port: 5055,
+                });
+                if d.ip.is_empty() {
+                    d.ip = addr.ip().to_string();
+                }
+                let dup = if d.nas_id.is_empty() {
+                    devices.iter().any(|x| x.ip == d.ip)
+                } else {
+                    devices.iter().any(|x| x.nas_id == d.nas_id)
+                };
+                if !dup {
+                    devices.push(d);
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -145,9 +188,8 @@ mod tests {
     #[test]
     fn request_roundtrip() {
         let req = make_request();
-        // hex-decode + decrypt must yield the magic JSON.
-        let ct = hex::decode(&req).unwrap();
-        let pt = crypto::decrypt_gcm(&crypto::derive_key_js(), &ct).unwrap();
+        // The wire body is the raw ciphertext; decrypting it must yield the magic JSON.
+        let pt = crypto::decrypt_gcm(&crypto::derive_key_js(), &req).unwrap();
         let v: Value = serde_json::from_slice(&pt).unwrap();
         assert_eq!(v["key"], DISCOVERY_MAGIC);
     }
@@ -166,8 +208,53 @@ mod tests {
     }
 
     #[test]
+    fn response_parse_accepts_hex_body() {
+        let d = Device {
+            nas_id: "Z04A123456".into(),
+            ip: "192.168.1.50".into(),
+            hostname: "zspace-nas".into(),
+            port: 5055,
+        };
+        let hexed = hex::encode(make_response(&d));
+        assert_eq!(parse_response(hexed.as_bytes()).expect("parse"), d);
+    }
+
+    #[test]
     fn rejects_garbage() {
-        assert!(parse_response("not-hex").is_none());
-        assert!(parse_response("00112233").is_none());
+        assert!(parse_response(b"not-hex").is_none());
+        assert!(parse_response(&[0x00, 0x11, 0x22, 0x33]).is_none());
+    }
+
+    #[test]
+    fn candidate_prefers_identity_then_single_anonymous() {
+        let devices = [
+            Device {
+                nas_id: "N1".into(),
+                ip: "10.0.0.1".into(),
+                hostname: String::new(),
+                port: 5055,
+            },
+            Device {
+                nas_id: String::new(),
+                ip: "10.0.0.2".into(),
+                hostname: String::new(),
+                port: 5055,
+            },
+        ];
+        assert_eq!(candidate_in(&devices, "N1").as_deref(), Some("10.0.0.1"));
+        assert_eq!(candidate_in(&devices, "NULL").as_deref(), Some("10.0.0.2"));
+        // An IP-shaped nas_id (IP-direct login) is used verbatim.
+        assert_eq!(candidate_in(&devices, "192.168.1.9").as_deref(), Some("192.168.1.9"));
+        // Several anonymous responders are ambiguous -> keep the relay tunnel.
+        let two = [
+            devices[1].clone(),
+            Device {
+                nas_id: String::new(),
+                ip: "10.0.0.3".into(),
+                hostname: String::new(),
+                port: 5055,
+            },
+        ];
+        assert_eq!(candidate_in(&two, "NULL"), None);
     }
 }

@@ -3335,3 +3335,43 @@ Bash 调用里。
 - 安装：通过系统授权弹窗执行 `apt install`，从 native.130 升级到 native.132；
   `dpkg-query` 为 install ok installed，`dpkg -V` 无输出，安装后播放器哈希一致，
   `/usr/bin/com.zspace.native.spark` 与 desktop 文件均存在。
+
+## 2026-12-02 局域网 NAS 仍走外网：发现帧格式 + 选路修复（native.135）
+
+- 现象：NAS 与 PC 同网段，客户端顶部仍是外网状态（红色地球「外网连接」）。
+- 根因（实机取证，只读探测）：
+  1. `discovery::discover` 把 AES-GCM 发现请求 **hex 编码**发出，真机 NAS 静默丢弃；
+     实测必须发**裸二进制密文**（tag 追加）才有回包（乱码请求无响应）。
+  2. `start_service` 只查发现缓存；正常账号登录不调 `search_device`，缓存恒空
+     → 一律 `relay tunnel` 走中继。
+  3. 即使解析到 IP，默认 scheme 是 `https`；NAS 5055 实际是纯 HTTP
+     （`/home/static/version` 200）。
+  4. 无活动连接时 `get_nas_status` 返回 `nas_id:""`；app 仅在 nas_id 匹配时采用
+     `local_network`，UI 回退「外网连接」；且顶层状态轮询落在两次请求之间时
+     `connected=false` → 显示「同局域网连接异常」。
+- 修复：
+  - discovery：请求改裸密文；响应仍解不开（设备侧密钥，key/iv/AAD/布局已穷举），
+    改为记录响应来源 IP（nas_id 空）。新增 `candidate_ip()`：精确 nas_id 优先，
+    唯一匿名响应者兜底，多个匿名响应者保守回中继。
+  - `start_service` 选路：`force_tunnel`/`connect_mode=1` > pinned IP > 缓存 >
+    1 秒 UDP 发现；直连 scheme 默认 `http`。**仅 5055（Web API）走 HTTP 前置代理**；
+    其他端口（同步 BEP 22000、rclone/MinIO 9001、P2P 22345）走透明 TCP 直连，
+    避免 webagent/rnd 注入破坏 BEP 帧与 S3 签名。
+  - `proxy` 新增 `SEEN`（首次代理连接置位，`stop_all` 清零）。
+  - `get_nas_status`：连接过一次后 `conn_type/connected` 保持到 `stop_all`；
+    `nas_id` 恒返回已配置值；`local_network` = 直连服务运行中（不再只看活动 socket）。
+- 验证：真实 NAS（同网段）`start_service` → `proxy 127.0.0.1:13579 -> http://<nas>:5055`
+  与 `tcp proxy 127.0.0.1:13581 -> <nas>:22000`，经代理取版本 200；客户端顶部提示
+  从「外网连接 / 同局域网连接异常」变为 **「同局域网连接」**；
+  `cargo test --release` 35 passed / 2 ignored。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.135-1_amd64.deb`
+  - 113,285,460 B，Installed-Size 397256 KiB，
+    SHA256 `c4a2da8406e48c0da63cd21a4077a8bb9f2c35bc2d02d4aecc12bcc135f26707`
+  - 自检全 PASS；解包核对 `sdk/libzrpc.so` SHA256
+    `d30b9affaab963dda70efbacd6e0934684e534914ceee0e5a66e8fa89cd3dabb`
+    （与本机构建一致），播放器哈希未变。
+  - 注：native.133/134 为同轮中间产物（透明 TCP 直连补丁前），已被 135 取代，勿装。
+- 坑：patch_app 复制 syncthing 时，若 dev 版 syncthing 仍在跑会报
+  `Text file busy`；先 `pkill -x syncthing` 再打补丁。
+- 未修：发现响应解不出 nas_id，故「局域网设备扫描」列表与 downloadByIp 仍拿不到 id；
+  同网段存在多台极空间时会保守走中继。

@@ -151,15 +151,31 @@ pub extern "C" fn libzrpc_start_service(enc_cfg: *const c_char) -> *const c_char
 
     // IP pinned by libzrpc_set_private_network_access wins over discovery
     // (the app uses it for IP-direct login). Empty => auto/LAN discovery.
-    let (pinned_ip, device_type) = {
+    let (pinned_ip, device_type, force_tunnel) = {
         let st = state().lock().unwrap();
-        (st.private_ip.clone(), st.device_type.clone())
+        (st.private_ip.clone(), st.device_type.clone(), st.force_tunnel)
     };
-    let discovered = crate::discovery::lookup_ip(&nas_id).unwrap_or_default();
+    // Normal account login passes only a nas_id: the official SDK discovers the
+    // NAS on the LAN and connects to it directly. Resolve through the discovery
+    // cache first; missing entries trigger one UDP broadcast (the app never
+    // calls search_device on the normal login path).
     let ip = if !pinned_ip.is_empty() {
         pinned_ip
+    } else if force_tunnel {
+        String::new()
     } else {
-        discovered
+        match crate::discovery::candidate_ip(&nas_id) {
+            Some(ip) => ip,
+            None => {
+                let found = crate::discovery::discover(Duration::from_millis(1000))
+                    .unwrap_or_default();
+                log(&format!(
+                    "start_service: discovery found {} responder(s)",
+                    found.len()
+                ));
+                crate::discovery::candidate_ip(&nas_id).unwrap_or_default()
+            }
+        }
     };
 
     // Remote NAS (behind NAT) or ForceExternal.txt (connect_mode=1): the
@@ -167,7 +183,7 @@ pub extern "C" fn libzrpc_start_service(enc_cfg: *const c_char) -> *const c_char
     // only present for the remote-access/cloud-phone helpers; the main web
     // proxy sends none, so its absence must not block the relay path.
     let forced_external = cfg["connect_mode"].as_u64().unwrap_or(0) == 1;
-    if forced_external || ip.is_empty() {
+    if force_tunnel || forced_external || ip.is_empty() {
         let params = crate::relay::ConnectParams {
             nas_id: nas_id.clone(),
             ztoken: cfg["ztoken"].as_str().unwrap_or("").to_string(),
@@ -209,17 +225,30 @@ pub extern "C" fn libzrpc_start_service(enc_cfg: *const c_char) -> *const c_char
         };
     }
 
-    let scheme = cfg["scheme"].as_str().unwrap_or("https");
-    let target = format!("{scheme}://{ip}:{remote_port}");
     {
         let mut st = state().lock().unwrap();
         st.nas_id = nas_id.clone();
         st.remote = false;
     }
-    match crate::proxy::start(local_port, target.clone()) {
-        Ok(_) => {
+    // 5055 is the NAS web/API (plain HTTP, benefits from the webagent/rnd
+    // injection). Everything else is a raw TCP service: Syncthing BEP (22000),
+    // MinIO/S3 (9001), P2P view (22345). An HTTP forwarder would corrupt them.
+    let result = if remote_port == 5055 {
+        // The NAS serves its web/API port (5055) over plain HTTP on the LAN; the
+        // relay tunnel is a transparent TCP pipe, so `scheme` only matters here.
+        let scheme = cfg["scheme"].as_str().unwrap_or("http");
+        let target = format!("{scheme}://{ip}:{remote_port}");
+        crate::proxy::start(local_port, target.clone())
+            .map(|_| format!("proxy 127.0.0.1:{local_port} -> {target}"))
+    } else {
+        let target = format!("{ip}:{remote_port}");
+        crate::proxy::start_tcp(local_port, target.clone())
+            .map(|_| format!("tcp proxy 127.0.0.1:{local_port} -> {target}"))
+    };
+    match result {
+        Ok(desc) => {
             state().lock().unwrap().started = true;
-            log(&format!("proxy 127.0.0.1:{local_port} -> {target}"));
+            log(&desc);
             // App expects code:"200" and data.host="ip:port", data.port, data.id.
             ret_string(json!({
                 "code": "200",
@@ -244,13 +273,19 @@ pub extern "C" fn libzrpc_stop_service(id: *const c_char) {
     if let Ok(port) = v.parse::<u16>() {
         crate::proxy::stop(port);
     }
-    state().lock().unwrap().started = false;
+    // Helper services (cloud phone / remote access) are stopped one by one;
+    // only drop the shared status when no proxy is left running.
+    if !crate::proxy::any_running() {
+        crate::proxy::reset_seen();
+        state().lock().unwrap().started = false;
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn libzrpc_stop_all_service() {
     log("stop_all_service");
     crate::proxy::stop_all();
+    crate::proxy::reset_seen();
     state().lock().unwrap().started = false;
 }
 
@@ -265,23 +300,34 @@ pub extern "C" fn libzrpc_get_nas_status() -> *const c_char {
 ///    "local_network":bool,"nas_id":"..."},"msg":"success"}
 /// `connected`/`conn_type` reflect an established NAS connection, not just a
 /// started local listener; there is no `online` field.
+///
+/// `local_network` describes the route the running service was bound to. The
+/// web UI reads it via `GET_PROXY_STATUS` (background.js `Ee()`); reporting it
+/// from live socket counts made it flap back to "外网连接" between requests, and
+/// a mismatched/empty `nas_id` makes the app discard `local_network` entirely.
 fn nas_status_json() -> Value {
     let (lan_active, tunnel_active) = crate::proxy::active_counts();
     let st = state().lock().unwrap();
-    let (conn_type, connected, local_network, nas_id) = if tunnel_active > 0 {
-        ("tunnel", true, false, st.nas_id.clone())
+    let seen = crate::proxy::seen();
+    let (conn_type, connected) = if tunnel_active > 0 {
+        ("tunnel", true)
     } else if lan_active > 0 {
-        ("direct", true, true, st.nas_id.clone())
+        ("direct", true)
+    } else if seen {
+        // Keep the route reported between requests: the UI polls this between
+        // XHRs and would otherwise show "同局域网连接异常" / "外网连接异常".
+        (if st.remote { "tunnel" } else { "direct" }, true)
     } else {
-        ("none", false, false, String::new())
+        ("none", false)
     };
+    let local_network = lan_active > 0 || (st.started && !st.remote);
     json!({
         "code": 200,
         "data": {
             "conn_type": conn_type,
             "connected": connected,
             "local_network": local_network,
-            "nas_id": nas_id
+            "nas_id": st.nas_id.clone()
         },
         "msg": "success"
     })
@@ -555,7 +601,7 @@ pub extern "C" fn libzrpc_check_ports(arg: *const c_char) -> *const c_char {
     let nas_ip = if !pinned.is_empty() {
         pinned
     } else {
-        crate::discovery::lookup_ip(&nas_id).unwrap_or_default()
+        crate::discovery::candidate_ip(&nas_id).unwrap_or_default()
     };
     ret_string(check_ports_impl(&nas_ip, &ports).to_string())
 }
