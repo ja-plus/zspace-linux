@@ -28,6 +28,12 @@ Usage:
      "你有新的版本可以进行升级" + en variants) to a fixed "此版本为开源实现，
      不随官方版本更新" notice, because the about/updates page is served by the
      NAS and its i18n bundle can't be patched in the client payload (see NOTICE_PATCHES).
+ 12. Disable the official client self-upgrade check on linux: the NAS web UI
+     calls upgrade.zenithspace.net itself and compares the returned app_version
+     with the client version, so the settings popover shows "发现新版本" and can
+     download/install the Windows package. In the main process we rewrite that
+     request's app_version to V99 so the server always answers "no update"
+     (see UPGRADE_PATCHES).
 
 Idempotent. Validates JS syntax before writing when a JS engine is available
 (`ZS_NODE` env, or `node` in PATH; the Electron binary works with
@@ -583,6 +589,40 @@ NOTICE_PATCHES = [
 ]
 
 
+# 关掉官方客户端自升级检查。设备端网页（NAS 的 /home 前端，随设备固件走）自己
+# 请求 upgrade.zenithspace.net/upgrade_server/v2/check_upgrade，把返回的
+# app_version 与本机版本比较，决定右上角设置面板是否显示
+#   「最新版本:V2.47.2026112701」+「发现新版本」按钮
+# 以及点开后「电脑客户端 V2.47… 取消/下载」的弹窗（走 IPC upgrade download/install，
+# 装的是 Windows 包，本机装不了）。页面代码不在载荷里，只能在 main 进程的
+# webRequest 层把这个请求的 app_version 改成 V99.0.0.0 —— 官方服务器只会回
+# 「无更新」（app_version/download_url 为空），页面把 appNew 置空，升级入口消失；
+# 设置面板会落到「已经是最新的版本了」，由 zs-open-source-notice.js 改写为开源提示。
+# 只改 APP_ZSPACE_DESKTOP_WIN（桌面客户端）的 check_upgrade，不碰
+# check_all_latest_version 与 NAS 系统/服务升级。
+UPGRADE_PATCHES = [
+    ("no-app-upgrade",
+     'i.app.on("ready",async()=>{',
+     'i.app.on("ready",async()=>{'
+     '"linux"==process.platform&&(()=>{try{'
+     'let hook=x=>{try{if(!x)return;'
+     'x.webRequest.onBeforeRequest({urls:["*://upgrade.zenithspace.net'
+     '/upgrade_server/v2/check_upgrade*"]},(d,cb)=>{try{'
+     'let u=new URL(d.url);'
+     'if("APP_ZSPACE_DESKTOP_WIN"!=(u.searchParams.get("app_id")||""))return void cb({});'
+     'if((u.searchParams.get("app_version")||"").indexOf("V99.")==0)return void cb({});'
+     'u.searchParams.set("app_version","V99.0.0.0"),'
+     'console.log("[upgrade] official app update check suppressed"),'
+     'cb({redirectURL:u.toString()})'
+     '}catch(x){console.log("[upgrade] rewrite failed: "+x.message),cb({})}});'
+     'console.log("[upgrade] hook installed on session")'
+     '}catch(x){console.log("[upgrade] hook failed: "+x.message)}};'
+     'hook(i.session.defaultSession),i.app.on("session-created",hook),'
+     'console.log("[upgrade] official app upgrade disabled")'
+     '}catch(x){console.log("[upgrade] install failed: "+x.message)}})();'),
+]
+
+
 def apply_patches(tag, patches):
     src = open(BG, encoding='utf-8').read()
     changed = False
@@ -738,6 +778,7 @@ if __name__ == '__main__':
     apply_patches('keeplogin', KEEP_LOGIN_PATCHES)
     apply_patches('font', FONT_PATCHES)
     apply_patches('notice', NOTICE_PATCHES)
+    apply_patches('upgrade', UPGRADE_PATCHES)
     strip_win32_bindings()
     install_fontfix()
     install_notice()

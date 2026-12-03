@@ -378,6 +378,10 @@ if [ -n "$PAYLOAD_DIR" ]; then
     expect A46 "开源提示脚本随包" test -s "$FILES_DIR/app/zs-open-source-notice.js"
     expect A47 "开源提示补丁已打" bash -c "[ \"\$(grep -oF 'zs-open-source-notice.js' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     expect A48 "开源提示文案在位" grep -qF '此版本为开源实现' "$FILES_DIR/app/zs-open-source-notice.js"
+    # 官方自升级：设备端网页直接请求官方升级接口，main 进程把 app_version 改成 V99
+    # 让服务器永远回「无更新」，设置面板不再出现「发现新版本」入口。
+    expect A49 "关闭官方更新检查补丁已打" bash -c "[ \"\$(grep -oF '[upgrade] official app update check suppressed' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
+    expect A50 "更新检查 URL 过滤在位" grep -qF '*://upgrade.zenithspace.net/upgrade_server/v2/check_upgrade*' "$FILES_DIR/app/background.js"
     # 笔记窗：capture 阶段截断页面自己的 contextmenu（否则收起态小条会被页面切成三个图标）
     expect A33 "笔记窗屏蔽页面右键处理器" bash -c "[ \"\$(grep -oF 'e.button&&e.stopPropagation()' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     # 笔记窗收起：尺寸+位置必须一次 setBounds 下发（分两步会被 WM 按旧宽度夹回屏幕内，

@@ -11,6 +11,7 @@
 |---|---|---|
 | `.agents/memory.md` | 跨会话记忆（决定、产物 SHA256、踩过的坑） | **每次会话开始** |
 | `.agents/sources.md` | 官方版本号与上游二进制版本（rclone / syncthing） | 要查版本时 |
+| `.agents/skills/official-upgrade-sync/SKILL.md` | 官方出新版本时的升级流程（拉包 → 对照 → 锚点审计 → 重建 → 验收） | **要升级到新版时** |
 | `docs/WINDOWS-UI-MEASURED.md` | Windows 版播放器的逐像素实测基线 | 动播放器 UI 时 |
 | `docs/PLAYER-FEATURE-PARITY.md` | 播放器功能对照表（已做/未做） | 排优先级时 |
 
@@ -45,6 +46,20 @@ scripts/build_native_deb.sh --rev N
 4. **载荷在 `native/work/`**：`electron/dist` + `app/extracted`。
    缺了会退化成假载荷（只验结构），**假载荷产出的包不能装**。
    真载荷构建约 2 分钟，产物约 117 MB。
+
+### 用户说「官方出新版本了 / 升级到 2.47」时
+
+**不要凭记忆手搓**，按 `.agents/skills/official-upgrade-sync/SKILL.md` 走：
+
+1. 查接口拿到新版本号与直链（`.agents/sources.md` §2）；和现有版本一样就停。
+2. 下载官方 exe（**>100 MB，先问用户**）→ 解 `app-64.7z` + `app.asar` →
+   落到 `native/work/app/extracted.new`，**不要就地覆盖 `extracted`**。
+3. 跑 skill §5 的锚点审计：`patch_app.py` 现在有 29 处写死锚点，
+   `MISSING`/`MULTI` 必须先修好，`font-unify` 显示已打是正常的。
+4. 复核 Electron 版本、`libzrpc`/播放器/挂载/同步的耦合面，以及设备端 UI
+   相关的三处注入（字体、开源提示、关闭更新检查）。
+5. 审计通过后再 `mv` 切换载荷，然后才走上面的打包流程，
+   构建时**显式传 `--version <新版本>`**（脚本默认值写死的是 2.46）。
 
 ### 你对产物负责
 
@@ -109,6 +124,7 @@ zspace-linux/
 ├── AGENTS.md            ← 你在读的这份
 ├── README.md            ← 给人看的
 ├── .agents/             ← 记忆与来源
+│   └── skills/          ← 项目 skill（official-upgrade-sync = 官方版本升级同步）
 ├── docs/                ← 播放器文档与 Windows 实测基线
 ├── native/
 │   ├── libzrpc/         替代官方 libzrpc.dll

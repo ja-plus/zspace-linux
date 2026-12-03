@@ -19,6 +19,12 @@
  *   toast 文本节点，凡是出现更新检查相关的文案就替换成写死的开源提示；
  *   已存在节点先扫一遍。纯文本替换，不动 DOM 结构、不动其他文案。
  *
+ * 另外兜底设置面板里的「发现新版本」按钮：main 进程虽然把 check_upgrade 的
+ *   app_version 改写成 V99（见 patch_app.py UPGRADE_PATCHES），但页面可能用
+ *   缓存回包或先比出版本差，按钮仍会出现，点开是装不了的 Windows 包弹窗。
+ *   这里把按钮文案换成与「无更新」一致的提示，并禁用点击（disabled +
+ *   aria-disabled + pointer-events:none + 捕获阶段拦截 click/keydown）。
+ *
  * 幂等：window.__zsOpenSourceNotice 标记防止重复注入；文本替换后不再命中
  *   同一正则，重复扫描天然幂等。同源 iframe 递归注入（与 fontfix 一致）。
  */
@@ -36,6 +42,22 @@
     /A new version is available for update\./i
   ];
 
+  // 「发现新版本」按钮文案（面板里那个蓝色按钮，点开是 Windows 包的下载弹窗）
+  var UPGRADE_LABEL = [
+    /^发现新版本$/,
+    /^(find|discover)\s+(the\s+)?new\s+version$/i,
+    /^new\s+version\s+(found|available)$/i
+  ];
+
+  function isUpgradeLabel(text) {
+    text = (text || '').trim();
+    if (!text) return false;
+    for (var i = 0; i < UPGRADE_LABEL.length; i++) {
+      if (UPGRADE_LABEL[i].test(text)) return true;
+    }
+    return false;
+  }
+
   function isTarget(text) {
     if (!text) return false;
     for (var i = 0; i < REPLACE.length; i++) {
@@ -44,9 +66,57 @@
     return false;
   }
 
+  // 把「发现新版本」按钮换成与无更新时一致的提示，并禁用点击。
+  // 设备端面板的按钮是 Element UI 的 <button class="el-button">，文案在内部
+  // span 里，所以从文本节点往上找可点击祖先；找不到就退回直接父元素。
+  function disableUpgradeButton(node) {
+    var el = node && node.parentNode;
+    if (!el) return;
+    var btn = null;
+    try {
+      btn = el.closest && el.closest('button, .el-button, [role="button"], a[href]');
+    } catch (e) {}
+    if (!btn) btn = el;
+    if (btn.nodeType !== 1) return;
+
+    btn.setAttribute('disabled', 'disabled');
+    btn.setAttribute('aria-disabled', 'true');
+    btn.setAttribute('tabindex', '-1');
+    try {
+      btn.classList.add('zs-upgrade-disabled', 'is-disabled');
+    } catch (e) {}
+    // 文案变长，放开按钮的 nowrap/固定高度，按内容换行显示
+    btn.style.setProperty('pointer-events', 'none', 'important');
+    btn.style.setProperty('cursor', 'default', 'important');
+    btn.style.setProperty('white-space', 'normal', 'important');
+    btn.style.setProperty('height', 'auto', 'important');
+    btn.style.setProperty('line-height', '1.5', 'important');
+
+    var doc = btn.ownerDocument;
+    if (doc && !doc.__zsUpgradeClickGuard) {
+      doc.__zsUpgradeClickGuard = 1;
+      var guard = function (e) {
+        var t = e.target;
+        try {
+          if (t && t.closest && t.closest('.zs-upgrade-disabled')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        } catch (x) {}
+      };
+      doc.addEventListener('click', guard, true);
+      doc.addEventListener('keydown', guard, true);
+    }
+  }
+
   function rewriteTextNode(node) {
     if (!node || node.nodeType !== 3) return false;
     var text = node.nodeValue || '';
+    if (isUpgradeLabel(text)) {
+      node.nodeValue = NOTICE;
+      disableUpgradeButton(node);
+      return true;
+    }
     if (!isTarget(text)) return false;
     // 整条 toast 命中就整体替换；否则只替换命中的子串，保留版本行等其他内容。
     var replaced = text;

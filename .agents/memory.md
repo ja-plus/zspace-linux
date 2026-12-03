@@ -3375,3 +3375,51 @@ Bash 调用里。
   `Text file busy`；先 `pkill -x syncthing` 再打补丁。
 - 未修：发现响应解不出 nas_id，故「局域网设备扫描」列表与 downloadByIp 仍拿不到 id；
   同网段存在多台极空间时会保守走中继。
+
+## 2026-12-03 关闭官方客户端自升级检查（设置面板「发现新版本」）
+- 现象：native.135 下右上角齿轮面板仍显示 `最新版本:V2.47.2026112701` +
+  「发现新版本」按钮，点开是「电脑客户端 V2.47… 取消/下载」弹窗。
+- 根因（真机取证）：这个面板和弹窗都是 **NAS 设备端网页**（`/home` 前端，
+  随设备固件走）渲染的，代码不在客户端载荷里。页面自己请求
+  `http(s)://upgrade.zenithspace.net/upgrade_server/v2/check_upgrade?app_id=APP_ZSPACE_DESKTOP_WIN&app_version=V<当前版本>…`
+  （`clientConsole.txt` 可见），把返回的 `app_version` 与 `$ipc.sendSync("getAppVersion")`
+  比较，大于当前版本才置 `appNew`，进而显示 `最新版本/发现新版本/红点`；
+  `download` 走 IPC `upgrade download/install`，装的是 Windows 包，本机装不了。
+  面板组件在设备端 `static/js/async/56754.*.js`，本机缓存里可直接读到。
+- 修法：`patch_app.py` 新增 `UPGRADE_PATCHES`（`apply_patches('upgrade', …)`），
+  在 background.js 的 `app.on("ready")` 开头挂 `webRequest.onBeforeRequest`：
+  只匹配该 `check_upgrade` 且 `app_id=APP_ZSPACE_DESKTOP_WIN` 的请求，把
+  `app_version` 改写成 `V99.0.0.0` 再重定向（已带 V99 的直接放行，防死循环；
+  同时挂 `app.on("session-created")` 覆盖分区 session）。官方服务器对更高版本
+  只回 `upgrade_level:"NO"`、`app_version` 为空 → 页面 `appNew` 置空 →
+  按钮/红点/`最新版本`行都不出现；面板落到「已经是最新的版本了」，
+  再由 `zs-open-source-notice.js` 改写成「此版本为开源实现，不随官方版本更新」。
+  不碰 `check_all_latest_version`（NAS 系统/服务升级）。
+- 证据：用 Electron 33.3.1（随包二进制）+ 127.0.0.1 跨源网页做端到端验证，
+  命中日志 `[upgrade] official app update check suppressed`，页面拿到
+  `{"code":"200","data":{...,"app_version":"","download_url":"","upgrade_level":"NO"}}`。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.136-1_amd64.deb`
+  - 113,269,404 B（约 108 MB），Installed-Size 397256 KiB，SHA256
+    `a049df46139d25d51fe077ac7908a6c40532a29be20ac89cbfb4b22b1150feb4`
+  - 自检新增 A49「关闭官方更新检查补丁已打」、A50「更新检查 URL 过滤在位」，全部 PASS
+  - 解包核对：包内 background.js 补丁命中 1 处（`node --check` 通过）；
+    `uzplayer/zspace-player` SHA256 `d5a43661…bc6fb6` 与本机 release 一致
+- 影响：改 `native/patches/patch_app.py`、`scripts/build_native_deb.sh`；
+  `native/work/app/extracted` 已带新补丁。
+- 安装：pkexec + apt-get 覆盖安装，135 → 136；`dpkg-query` 为 install ok installed，
+  `dpkg -V` 无输出，包内 background.js 补丁命中 1 处，播放器哈希与 release 一致。
+  运行中的客户端需完全退出再启动才加载新 background.js。
+
+## 2026-12-03 新增项目 skill：official-upgrade-sync（官方版本升级）
+- 背景：官方出新版本时要重新拉包、解 asar、迁移 29 处 background.js 锚点，
+  流程一直靠记忆和会话交接，容易漏审计、漏设备端 UI 复核。
+- 决定/结论：写进项目 skill `.agents/skills/official-upgrade-sync/SKILL.md`，
+  并在 `AGENTS.md` 的「开工前必读」表、§1 打包节、§5 目录一览三处引用。
+  skill 固定六步：查版本 → 拉包解包到 `extracted.new` → 对照旧载荷 →
+  锚点审计（附可执行脚本与判读规则）→ 原生组件/设备端 UI 复核 → 切换载荷、
+  构建、安装验收；末尾附常见失败对照表。
+- 证据：审计脚本在当前载荷上实测 29 项全部 `already`（`font-unify` 显示
+  `already(font, 锚点被 notice 改写)` 是预期），退出码 0；frontmatter 校验通过
+  （name 与目录同名、description 108 字符、无 `: `/尖括号）。
+- 影响：以后用户说「官方出 2.47 了 / 升级到新版」时按该 skill 执行，
+  不再临时拼流程。
