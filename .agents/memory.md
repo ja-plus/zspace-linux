@@ -3423,3 +3423,37 @@ Bash 调用里。
   （name 与目录同名、description 108 字符、无 `: `/尖括号）。
 - 影响：以后用户说「官方出 2.47 了 / 升级到新版」时按该 skill 执行，
   不再临时拼流程。
+
+## 2026-12-03 设置面板「发现新版本」按钮改为提示并禁用（DOM 兜底）
+- 需求：设置面板里 `发现新版本` 这几个字也换成与「无更新」一致的提示
+  `此版本为开源实现，不随官方版本更新`，且按钮禁用。
+- 做法：改 `native/patches/open-source-notice.js`。`rewriteTextNode` 先按
+  `UPGRADE_LABEL`（`^发现新版本$` + 英文变体）识别按钮文案，命中后把文本节点
+  换成同一 `NOTICE` 常量，再 `disableUpgradeButton`：向上找
+  `button/.el-button/[role=button]/a[href]`，设 `disabled`/`aria-disabled`/
+  `tabindex=-1`、加 `is-disabled zs-upgrade-disabled`、`pointer-events:none`
+  并放开 `white-space/height` 让长文案换行；同时在 document 捕获阶段拦
+  click/keydown，防止 `@click` 委托仍触发。MutationObserver + 1.5s 重扫保证
+  面板重渲染后新出现的按钮同样被改写（幂等：替换后文本不再命中）。
+- 证据：`node --check` 通过；headless Chrome 用仿 Element UI 的
+  `<button class="el-button"><span>发现新版本</span></button>` 实测
+  RESULT=PASS —— 文案变为提示、`disabled=true`、`pointer-events=none`、
+  `click()` 后监听器计数 0；动态插入的新按钮 800ms 内同样被改写；版本行
+  `V2.46...发布于...`、`最新版本:V2.47...` 与既有 toast 改写不受影响。
+- 影响：只改 `native/patches/open-source-notice.js`；未打包、未安装。
+  构建时 `patch_app.py` 的 `install_notice()` 会把它复制进载荷，无需改
+  `patch_app.py`/自检。
+
+## 2026-12-03 打包 native.137（「发现新版本」按钮改写禁用随包）
+- 打包前最大产物 native.136，`pgrep -f "^bash scripts/build_native_deb.sh"` 无并发实例。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.137-1_amd64.deb`
+  - 大小 **109 MB**，Installed-Size 397260 KiB，SHA256
+    `547749015a933b3fa265763c0f266b217c8a0533a4d80dfabc4eb652dffbfe39`
+  - 清除 BASH_ENV/rm 包装后 `bash scripts/build_native_deb.sh --rev 137`，真载荷。
+  - 自检 A1–C6 全部 PASS。构建日志里 `font-unify: WARNING: anchor not found`
+    是预期：锚点已被 notice 补丁改写，字体脚本本身已装好（A30–A32 PASS）。
+- 解包核对：包内 `zs-open-source-notice.js` 8107 B，md5 与源文件一致
+  （`9cec0396…`）；background.js 注入引用 1 处；
+  `uzplayer/zspace-player` SHA256 `d5a43661…bc6fb6` 与本机 release 一致。
+- 未安装、未做安装后真机验收（需在设置面板确认按钮变提示且不可点）。
+
