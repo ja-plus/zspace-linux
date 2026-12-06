@@ -623,6 +623,41 @@ UPGRADE_PATCHES = [
 ]
 
 
+UPLOAD_PATCHES = [
+    # 拖拽上传时 `file.name` 拿到的是本地绝对路径（如
+    # /home/u/Downloads/a.iso），官方代码直接拼在 basePath 后面，远端目标就
+    # 变成了 <basePath>/home/u/Downloads/a.iso。NAS 对
+    # /sata11/my/data/系统/镜像/home/japlus/Downloads 报 N001320「父文件不存在」，
+    # 上传秒失败；大文件则先被接收几百 MB 再被服务端断开。
+    # 单文件上传的目标只应是「当前远端目录 + 文件名」，所以取 basename。
+    ("upload-basename",
+     '}else this.targetPath=e.basePath+"/"+this.file.name;',
+     '}else this.targetPath=e.basePath+"/"+String(this.file.name||"").split(/[\\\\/]/).pop();'),
+    # realTargetPath 是 getTmpInfo（断点续传）/重命名/完成回调用的远端路径，
+    # 官方同样直接拼本地绝对路径，结果 `<目录>//home/u/a.iso`：tmpinfo 永远查不到
+    # 临时文件，断线后只能从 0 重传。两处都要取 basename。
+    ("upload-basename-exist",
+     'if(o==n)return this.realTargetPath=this.existedPaths[o]+"/"+this.file.name,',
+     'if(o==n)return this.realTargetPath=this.existedPaths[o]+"/"+String(this.file.name||"").split(/[\\\\/]/).pop(),'),
+    ("upload-basename-newdir",
+     'this.realTargetPath=t+"/"+this.file.name,',
+     'this.realTargetPath=t+"/"+String(this.file.name||"").split(/[\\\\/]/).pop(),'),
+    # 局域网分支原本是 `uploadSlice`（默认 0）→ 兜底 10000MB，即整文件单请求。
+    # 实测这台 NAS 对单请求有约 30 秒上限：大文件传到 200~340MB 就被断开，
+    # 小文件秒过；而远端分支用 dynamicSplitSize（0.1MB 起步、按实测速度涨到
+    # 2MB）就从不触发。这里把「0」的语义改成复用同一套自适应分片，避免把
+    # 固定字节数写死（慢网下一个大分片本身就会超时）。
+    ("upload-adaptive-split",
+     '(e=parseInt(a.a.state.app.uploadSlice),(isNaN(e)||e<=0)&&(e=1e4))',
+     '(e=parseInt(a.a.state.app.uploadSlice),(isNaN(e)||e<=0)&&(e=this.dynamicSplitSize))'),
+    # 速度自适应原本只在 !isLocalNetwork 时才跑，局域网下放开，分片才会随
+    # 实测带宽变化（0.1 / 0.3 / 1 / 2MB）。
+    ("upload-adaptive-grow",
+     'if(!this.isLocalNetwork){let e=(new Date).getTime()-this.startTime;if(e>0){',
+     'if(!0){let e=(new Date).getTime()-this.startTime;if(e>0){'),
+]
+
+
 def apply_patches(tag, patches):
     src = open(BG, encoding='utf-8').read()
     changed = False
@@ -779,6 +814,7 @@ if __name__ == '__main__':
     apply_patches('font', FONT_PATCHES)
     apply_patches('notice', NOTICE_PATCHES)
     apply_patches('upgrade', UPGRADE_PATCHES)
+    apply_patches('upload', UPLOAD_PATCHES)
     strip_win32_bindings()
     install_fontfix()
     install_notice()
