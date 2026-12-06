@@ -214,9 +214,12 @@ TRAY_PATCHES = [
     # Linux: the tray backend does not emit "double-click"; two fast clicks are
     # what the user does. Treat the 2nd click within the DE double-click window
     # as a double-click and show the main window.
+    # 同一处顺手记录点击瞬间的光标位置：官方 click 处理器有 300 ms 延时，
+    # 等 n() 真正 show 时鼠标可能已经移开（日志里点托盘却记到屏幕中间）。
     ("tray-linux-doubleclick",
      'this.tray.on("click",e=>{e&&e.preventDefault&&e.preventDefault(),o=!1,',
      'this.tray.on("click",e=>{e&&e.preventDefault&&e.preventDefault(),'
+     '"linux"==process.platform&&(this.__trayClickPos=i.screen.getCursorScreenPoint()),'
      '"linux"==process.platform&&(()=>{let n=Date.now();'
      'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
      'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
@@ -372,18 +375,81 @@ TRAY_PATCHES = [
      'if("linux"==process.platform){let p=i.screen.getCursorScreenPoint();'
      'e={x:p.x,y:p.y,width:0,height:0}}'
      'let t,n=Math.round(e.x+e.width/2-145);'),
-    # Linux 下 Tray.getBounds() 不可信：有的桌面返回 0,0,0,0，有的返回一个
-    # 停在原点的小矩形，官方公式会把它当成图标位置，弹窗就跑到屏幕左上角/别处。
-    # 这里在 Linux 上**无条件**用光标位置当锚点（点托盘时鼠标就在图标上），
-    # 并把锚点高度设成 32：图标在上半屏时弹窗落在图标下方，下半屏时落在上方。
+    # Linux 下 Tray.getBounds() 不可信（有的桌面返回 0,0,0,0，有的返回停在原点的
+    # 小矩形），官方公式会把弹窗放到屏幕左上角/别处。native.13 先用光标当锚点，
+    # 但 DDE 的托盘图标可能在上拉面板里、且官方 click 处理器有 300 ms 延时，
+    # 取到的 y 可能在屏幕中部，官方「弹窗底边=光标 y」会把 418 高的面板顶到顶部
+    # （native.144 实测 1000,88 → 物理 1500,132）。现在改为按 dock 所在边定位。
     ("tray-popup-pos",
-     'getTrayPopupPosition(){const e=this.tray.getBounds(),t=i.screen.getAllDisplays(),',
      'getTrayPopupPosition(){let e=this.tray.getBounds();'
-     'if("linux"==process.platform){'
-     'let p=i.screen.getCursorScreenPoint();'
+     'if("linux"==process.platform){let p=i.screen.getCursorScreenPoint();'
      'console.log("[tray] popup anchor cursor "+p.x+","+p.y+" bounds="+JSON.stringify(e));'
      'e={x:p.x,y:p.y,width:0,height:32}}'
+     'const t=i.screen.getAllDisplays(),',
+     # native.144：光标锚定还不够。DDE 的托盘图标可能位于 dock 上方的展开面板里，
+     # 点击位置在 workArea 中间，官方公式「弹窗底边=光标 y」会把 418 高的面板顶到
+     # 屏幕最上面（实测 createTrayWin 1000,88 → 物理 1500,132）。改成按 dock 所在
+     # 边定位：底部/右侧 dock 一律贴 workArea 右下角并向上展开，水平仍以点击位置居中
+     # （夹在 workArea 内）；顶部 dock 贴顶部，左侧 dock 贴左侧。
+     'getTrayPopupPosition(){let e=this.tray.getBounds();'
+     'if("linux"==process.platform){'
+     'let p=this.__trayClickPos||i.screen.getCursorScreenPoint(),'
+     'd=i.screen.getDisplayNearestPoint(p),b=d.bounds,w=d.workArea;'
+     'console.log("[tray] popup anchor click "+p.x+","+p.y'
+     '+ " workArea="+JSON.stringify(w));'
+     'let x=Math.ceil(p.x-150),y=w.y+w.height-422;'
+     'w.y>b.y&&(y=w.y+4);'
+     'w.x>b.x&&(x=w.x+4);'
+     'w.x+w.width<b.x+b.width&&(x=w.x+w.width-304);'
+     'x<w.x+4&&(x=w.x+4),x+300>w.x+w.width-4&&(x=w.x+w.width-304);'
+     'return{x:x,y:y}}'
      'const t=i.screen.getAllDisplays(),'),
+    # 白屏根因（NAS Web 2.3.2026101601 实测）：
+    # `/home/syncTray` 现在返回的是 apphome_autoBackup 那套 SPA，它的 router
+    # base 是 `/apphome_autoBackup/`，而 location 是 `/home/syncTray`，路由永远
+    # 落不到 /syncTray，页面卡在 #app_mount_loading 的白色遮罩（4 个蓝点）。
+    # 用同版本 Electron 空窗复现：route="/"、loadingDisplay="flex"、正文为空。
+    # Linux 改为加载桌面 SPA `/home/`（base=/home/），再在主世界把 router
+    # push 到 /syncTray；实测正文正常渲染（文档同步/设置/打开极空间/退出）。
+    ("tray-popup-linux-spa",
+     'let n=t+"/home/syncTray";X(n),new Promise(e=>setTimeout(e,10));'
+     'let o=global.webClientVersion||"";'
+     'o&&o.split(".").pop()<2025010201&&(n=t+"/home/tray");',
+     'let n=t+"/home/syncTray";X(n),new Promise(e=>setTimeout(e,10));'
+     'let o=global.webClientVersion||"";'
+     'o&&o.split(".").pop()<2025010201&&(n=t+"/home/tray");'
+     '"linux"==process.platform&&(n=t+"/home/",X(n));'),
+    # 桌面 SPA 在 `/home/` 挂载后把路由推到 /syncTray（或旧版的 /tray）。
+    # 每 250 ms 检查一次，直到 $route.fullPath 真的是目标路由，最多 20 s；
+    # 弹窗被关闭时 this.trayMsgWindow 为空，循环自然退出。
+    ("tray-popup-linux-route",
+     'this.trayMsgWindow.loadURL(n),',
+     'this.trayMsgWindow.loadURL(n),"linux"==process.platform&&(()=>{'
+     'let v=global.webClientVersion||"",'
+     'zr=v&&v.split(".").pop()<2025010201?"/tray":"/syncTray",tries=0,'
+     'hit=()=>{let w=this.trayMsgWindow;if(!w)return;'
+     'w.webContents.executeJavaScript("(()=>{'
+     'const a=document.getElementById(\\"app\\"),v=a&&a.__vue__;'
+     'if(!v||!v.$router)return false;'
+     'if(v.$route&&v.$route.fullPath==\\""+zr+"\\")return true;'
+     'try{v.$router.push(\\""+zr+"\\").catch(function(){})}catch(e){}'
+     'return false})()")'
+     '.then(d=>{d||(++tries<80&&setTimeout(hit,250))})'
+     '.catch(()=>{++tries<80&&setTimeout(hit,250)})};setTimeout(hit,300)})(),'),
+    # 位置：弹窗每 10 分钟在「当时的光标位置」重建一次并隐藏；点击托盘时
+    # 官方顺序是 show() → setPosition()，KWin 在窗口刚映射时会丢掉这次移动，
+    # 弹窗就停在重建时的位置（日志里常见右上角 1117,90）。先移动再 show，
+    # 并在映射后 50 ms 再补一次，确保最终落点就在托盘图标旁。
+    ("tray-show-position",
+     'n=()=>{if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
+     'let t=e.x,n=e.y;'
+     'this.trayMsgWindow.show(),this.trayMsgWindow.setPosition(t,n)}',
+     'n=()=>{if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
+     'let t=e.x,n=e.y;'
+     'try{this.trayMsgWindow.setPosition(t,n)}catch(x){}'
+     'this.trayMsgWindow.show(),'
+     'setTimeout(()=>{try{this.trayMsgWindow&&'
+     'this.trayMsgWindow.setPosition(t,n)}catch(x){}},50)}'),
 ]
 
 

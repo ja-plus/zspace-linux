@@ -3547,3 +3547,52 @@ Bash 调用里。
   `vuex.json` 的 `uploadSlice` 已从 32 改回 0（走自适应）。
 - 实测参考：固定 32MB 分片时，3.9GB 文件连续传过 25 片（约 800MB）无 502，
   说明分片能绕开上限。
+
+## 2026-12-06 托盘单击弹窗白屏与位置修复（native.143）
+
+- 背景：用户反馈单击托盘图标弹出的 300x418 面板全白，且不在图标附近。
+- 白屏根因（同版本 Electron 空窗复现）：
+  - `createPopupWindow()` 加载 `<ApiHost>/home/syncTray`；NAS Web 2.3.2026101601
+    在这个路径返回的是 **apphome_autoBackup** 那套 SPA（index.ea4ee95e），
+    它的 router base 是 `/apphome_autoBackup/`，与 `/home/syncTray` 对不上，
+    路由永远是 `/`，页面停在 `#app_mount_loading` 的白色遮罩（4 个蓝点）。
+    实测 DOM：`route="/"`、`loadingDisplay="flex"`、`body.innerText` 为空。
+  - `/home/tray` 同样返回 apphome，旧版回退路径也一样白。
+  - 桌面 SPA（`/home/`，index.2695eb55，base=`/home/`）里本来就有 `/syncTray`
+    路由；实测「加载 `/home/` 后把 router push 到 `/syncTray`」能正常渲染
+    （文档同步/设置/打开极空间/退出，loading 遮罩移除）。
+- 位置根因：弹窗每 10 分钟按当时光标位置重建并隐藏；点击时官方顺序是
+  `show()` → `setPosition()`，KWin 在窗口刚映射时丢掉这次移动，弹窗停在
+  重建位置（日志 `createTrayWin 1117 90` → 右上角 1675,135）。
+- 修复（`patch_app.py` 的 TRAY_PATCHES）：
+  1. `tray-popup-linux-spa`：Linux 改为加载 `<ApiHost>/home/`。
+  2. `tray-popup-linux-route`：主进程在页面里每 250 ms 找
+     `#app.__vue__.$router`，push `/syncTray`（旧 Web 版本用 `/tray`），
+     直到 `$route.fullPath` 确认命中，最多 20 s；窗口关闭则退出。
+  3. `tray-show-position`：先 `setPosition` 再 `show`，映射后 50 ms 再补一次。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.143-1_amd64.deb`
+  113,295,868 B；SHA256 `0088d073a0b4c7fd55f28244ccc315ef7ad167ea28f9aedc22617886e03c56d7`；
+  自检全 PASS；包内 `background.js` 三处新补丁各 1 处，播放器 SHA256 与
+  `native/player/target/release/zspace-player`（d5a43661…）一致。
+- 待用户实测：装 native.143 后重启客户端，单击托盘图标看内容与位置。
+
+## 2026-12-06 托盘弹窗位置二修（native.144）
+
+- 背景：装 native.143 后白屏已好（能看到「暂无任务/文档同步」），但弹窗跑到
+  屏幕上方，不在托盘图标附近。
+- 证据（journalctl 里的 `[tray] popup anchor cursor`）：
+  - 用户在 22:24:56–22:25:28 多次点托盘，日志记录的位置是 (1125,802)/(1150,506)
+    DIP，而不是 dock 图标所在的 y≈927 DIP。
+  - 官方 click 处理器有 300 ms 延时，`getTrayPopupPosition()` 是在延时之后才取
+    光标；此时鼠标可能已移动。且官方公式「弹窗底边=光标 y」对屏幕中部的点会
+    把 418 高的面板顶到 `y≈88`（物理 132），就是用户截图的位置。
+- 修复：
+  1. `tray-linux-doubleclick` 补丁里在 click 事件到达时立刻记
+     `this.__trayClickPos=screen.getCursorScreenPoint()`。
+  2. `tray-popup-pos` 改为按 dock 边定位：底部/右侧 dock → 贴 workArea 右下角
+     向上展开（y=workArea.bottom-422），水平仍以点击 x 居中并夹在 workArea 内；
+     顶部 dock 贴顶部；左侧 dock 贴左侧。日志改为 `[tray] popup anchor click`。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.144-1_amd64.deb`
+  113,281,556 B；SHA256 `20f942dd68d21673b93370e7c70c20b09cc5ef91a50e36177022596319437741`；
+  自检全 PASS；包内 `__trayClickPos`×2、`popup anchor click`×1、
+  `w.y+w.height-422`×1、`/home/` 托盘入口×1；播放器 SHA256 与本地一致。
