@@ -3457,3 +3457,93 @@ Bash 调用里。
   `uzplayer/zspace-player` SHA256 `d5a43661…bc6fb6` 与本机 release 一致。
 - 未安装、未做安装后真机验收（需在设置面板确认按钮变提示且不可点）。
 
+
+## 2026-12-06 拖入文件上传必闪退（SIGTRAP/int3）——proxy 全量缓冲请求体
+- 现象：往文件管理里拖 ISO 上传，客户端立刻消失；之后每次启动都在 0.5~3 s 内再次
+  崩溃（启动时恢复上传队列），表现为「打不开了」。退出码 133，无任何日志。
+- 定位证据：`main.log` 最后一行停在 `Upload by split to size 10000MB`；
+  LD_PRELOAD 钩子抓到 `SIGTRAP` + `si_code=128(SI_KERNEL)`，RIP 在
+  `electron+0x615c14d`（`int3` 后的下一字节），该地址位于 PartitionAlloc 区域，
+  即 Chromium 官方构建的 `ImmediateCrash()/OOM_CRASH()`——不打日志直接 trap。
+  采样 RSS 全程只有 ~70 MB（分配当场失败，根本不会涨）；把 4 个上传任务置为
+  暂停后应用立刻能正常启动 → 触发器锁定在上传链路。
+- 根因：`native/libzrpc/src/proxy.rs` 的 `handle()` 先
+  `let mut body = vec![0u8; content_length]`，再 `read_exact`。
+  上传接口的 `Content-Length` 是**整个文件大小**（这些 ISO 1.4~5.2 GB，4 个并发
+  约 13.6 GB）。这个库跑在 Electron 主进程里，malloc 被 PartitionAlloc 接管，
+  一次超大分配失败就走 `OOM_CRASH()` → `int3`，整个应用被带走。
+- 修复：请求体改为流式——`reqwest::blocking::Body::new(ContentLengthReader{..})`，
+  新加的 `ContentLengthReader` 只放行 `Content-Length` 个字节后返回 EOF
+  （客户端发完 body 不会关连接，不截断的话 reqwest 会一直等）。
+  同步更新模块文档（原来是「full-body buffering」）。
+- 回归测试：`proxy::tests::forwards_request_body_without_buffering`——
+  客户端只发前 64 KiB 就停，要求上游在剩余 body 到达前先收到数据；
+  修复前必失败（旧实现要等满 256 KiB 才连上游），修复后通过。
+  `cargo test --release` 36 passed / 0 failed。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.138-1_amd64.deb`
+  - 113,287,944 B，Installed-Size 397264 KiB，SHA256
+    `88774a2ab9b955eec11c4cc2071cbc0f961c7687bc20bdac0aafae700152412a`
+  - 自检 A1–C6 全 PASS；解包核对 `app/sdk/libzrpc.so` =
+    `79a4b52cbbde233938041443eb8dfb39d6c5fd4ee563424337fa0af38d10d1cb`
+    （与本机 release 一致），`uzplayer/zspace-player` 仍是
+    `d5a43661…bc6fb6`。已 pkexec + apt 覆盖安装，`dpkg -V` 无输出。
+- 数据处置：4 条 `UploadTask`/`UploadFiles` 记录已删除（改前备份在
+  `/tmp/zs-db-backup/`），用户会重新拖一次。**没有向 NAS 写入任何文件数据**：
+  所有上传都被 NAS 以 `N001320 父文件不存在` 立即驳回；仅可能创建过空目录
+  `/sata11/my/data/系统/镜像/home/japlus/Downloads`。
+- 遗留疑点（未修，待确认）：拖入上传时远端路径被拼成
+  `<basePath>/home/japlus/Downloads/xxx.iso`——`UploadTask.name` 存的是本地
+  **绝对路径**而不是文件名，多套了一层 `home/japlus/Downloads`。需要先用官方
+  Windows 客户端确认这是不是官方行为，不能凭猜测改。
+
+## 2026-12-06 上传失败真因：远端路径拼进了本地绝对路径（拖拽上传全挂）
+- 现象：拖拽上传一律失败。小文件秒失败，UI 报「父文件不存在」；大文件先传到
+  200~340 MB 再被服务端断开，看起来像「30 秒超时」，易误判为 NAS 侧限流。
+- 证据：`main.log` 里 `targetPath: /sata11/my/data/系统/镜像/home/japlus/Downloads/xxx.iso`，
+  NAS 对 `/sata11/my/data/系统/镜像/home/japlus/Downloads` 返回 `N001320 父文件不存在`；
+  8 MB 测试文件（`~/Downloads/zs-upload-test-8mb.bin`）同样秒失败，排除了「大小/时长阈值」。
+  另：下载/播放长期正常，说明 5055 通道本身没有 30 秒硬限。
+- 根因：官方 background.js 里单文件上传是
+  `this.targetPath = basePath + "/" + this.file.name`，而拖拽时 `file.name` 是
+  **本地绝对路径**（`/home/japlus/Downloads/a.iso`），远端就多出一层
+  `home/japlus/Downloads`。`createPaths()` 里两处 `realTargetPath` 也这么拼，
+  导致 `getTmpInfo`（断点续传）永远查不到临时文件，断线只能从 0 重传。
+- 修复：`native/patches/patch_app.py` 新增 `UPLOAD_PATCHES` 三条锚点补丁，统一取
+  basename：`String(this.file.name||"").split(/[\\/]/).pop()`，覆盖
+  `targetPath` / `realTargetPath`(已存在分支) / `realTargetPath`(新建目录分支)。
+- 验收：dev 载荷实测 8 MB 文件，日志 `targetPath: /sata11/my/data/系统/镜像/zs-upload-test-8mb.bin`
+  并 `handleSuccessInner` 成功（远端不再多出 `home/japlus/Downloads`）。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.141-1_amd64.deb`
+  SHA256 `5e613861b26081747776dd0a9e59fe0412cac151015f43ed7e1ed3debe1b71a0`，
+  自检全 PASS；包内 `background.js` basename 补丁 3 处、旧写法 0 处，
+  `sdk/libzrpc.so` = `3449c85f…dacb9`（带 502 诊断信息的那版）。已安装。
+- 顺带：`proxy.rs` 的 502 现在带完整错误链与 `bodySent`（本轮定位用），保留有价值。
+- 未验证：3.9 GB 大文件的断点续传（需真机传一次确认 tmpinfo 路径已正确）。
+
+## 2026-12-06 官方 libzrpc_x64.dll 静态分析 + 局域网自适应分片
+- 取证：下载官方 Windows 包 V2.47.2026112701（321.8MB，
+  `update.zenithspace.net/.../zspace_windows_2.47.2026112701_112716.exe`）到
+  `native/work/official/`（gitignore）；`7z x '$PLUGINSDIR/app-64.7z'` →
+  `npx @electron/asar extract-file app.asar sdk/libzrpc_x64.dll`（13,260,168 B，
+  PE32+ stripped）。
+- 结论（官方代理模型，与我们的实现对照）：
+  - 只导入 `WS2_32/MSWSOCK/IPHLPAPI/bcrypt/CRYPT32`，**没有 winhttp/wininet**
+    → 自己实现 HTTP 栈（`zsi::transport::http_base_filter`），是「HTTP 感知代理」，
+    不是纯隧道；我们丢 Host / 追加 webagent 的方向与官方一致（DLL 含
+    `webagent`×8、`rnd=`×5、`Host: %s:%u`、`User-Agent: %s`）。
+  - 有专门的 upload 分支：`RP_FILE_UPLOAD`、`/v2/file/upload`、`file_upload`。
+  - 只看到「首字节 peek 超时」「连接超时后取消」，**没有发现按总时长的超时**；
+    也没发现代理层自带分片 → `uploadSlice=0 → 10000MB 单请求`确属官方行为。
+  - 5055 只服务明文 HTTP（`https://192.168.5.47:5055` 握手失败），官方日志里的
+    `connecting ... via https` 不适用于局域网直连，故 scheme 不是差异点。
+- 判断：~30 秒切断发生在 NAS 侧（单请求时长上限），不是我们的代理（`timeout(None)`）
+  也不是应用看门狗（`Upload request timeout` 计数 0）。
+- 改动：`patch_app.py` 新增两条锚点补丁，把局域网「uploadSlice=0」的语义从
+  「10000MB 整文件」改成复用远端那套 `dynamicSplitSize`（0.1MB 起步，按实测带宽
+  涨到 0.3/1/2MB），并放开速度自适应在局域网也生效。避免把分片字节数写死
+  （固定 32MB 在弱网下同样会超时）。
+- 产物：`build/...native.142-1_amd64.deb`，自检全 PASS；包内 background.js：
+  basename 3 处、`e=this.dynamicSplitSize` 2 处、`if(!0){...}` 1 处、`e=1e4` 0 处。
+  `vuex.json` 的 `uploadSlice` 已从 32 改回 0（走自适应）。
+- 实测参考：固定 32MB 分片时，3.9GB 文件连续传过 25 片（约 800MB）无 502，
+  说明分片能绕开上限。
