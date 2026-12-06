@@ -6,14 +6,16 @@
 //! `rnd=<ts>_<rand>` cache-buster. Upstream uses standard TLS (nas_confirm uses
 //! boost.asio.ssl https_client); self-signed NAS certs are accepted.
 //!
-//! M2: blocking HTTP/1.1 forward with full-body buffering (adequate for the
-//! file/browse API). Streaming/WebSocket (video/events) is upgraded in M5.
+//! M2: blocking HTTP/1.1 forward. Request and response bodies are streamed
+//! verbatim — an upload declares the whole file as Content-Length, so buffering
+//! either side would allocate GBs inside the app's process.
+//! Streaming/WebSocket (video/events) is upgraded in M5.
 //! Real-NAS header/auth behavior is confirmed by capture (task #12).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -393,6 +395,38 @@ fn normalize_path(path: &str) -> String {
     p
 }
 
+/// Exposes exactly `len` bytes of an upload body to reqwest, then EOF.
+///
+/// The client socket stays open after the body (it is waiting for the response),
+/// so the raw stream never reports EOF on its own. Without this bound reqwest
+/// keeps polling for more body bytes and the request is never completed.
+struct ContentLengthReader<R> {
+    inner: R,
+    remaining: usize,
+    /// Bytes handed to reqwest so far; reported when the upload fails so a
+    /// truncated body can be told apart from an upstream-side abort.
+    sent: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for ContentLengthReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = self.remaining.min(buf.len());
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "client closed mid-body",
+            ));
+        }
+        self.remaining -= n;
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
 fn handle(stream: TcpStream, client: &reqwest::blocking::Client, target: &str) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -434,11 +468,6 @@ fn handle(stream: TcpStream, client: &reqwest::blocking::Client, target: &str) -
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
-
     // `/splay/` is the media stream: the official header templates do not
     // inject webagent/rnd there, and extra query params may break seeking.
     let path = if raw_path.starts_with("/splay/") {
@@ -449,7 +478,23 @@ fn handle(stream: TcpStream, client: &reqwest::blocking::Client, target: &str) -
     let url = format!("{target}{path}");
     let is_head = method.eq_ignore_ascii_case("HEAD");
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let resp = client.request(m, &url).headers(headers).body(body).send();
+
+    // Uploads (`/v2/file/upload`) declare Content-Length of the whole file, which
+    // can be several GB. Buffering that many bytes on the request path is fatal:
+    // this library runs inside the Electron main process, where malloc is
+    // PartitionAlloc and a failed allocation ends in an unannounced `int3`
+    // (OOM_CRASH) that kills the client — no log, exit code 133. Hand the socket
+    // to reqwest as a stream so the body is forwarded chunk by chunk.
+    let mut req = client.request(m, &url).headers(headers);
+    let body_sent = Arc::new(AtomicU64::new(0));
+    if content_length > 0 {
+        req = req.body(reqwest::blocking::Body::new(ContentLengthReader {
+            inner: reader,
+            remaining: content_length,
+            sent: body_sent.clone(),
+        }));
+    }
+    let resp = req.send();
 
     match resp {
         Ok(mut resp) => {
@@ -511,7 +556,30 @@ fn handle(stream: TcpStream, client: &reqwest::blocking::Client, target: &str) -
             }
         }
         Err(e) => {
-            let msg = format!("{{\"code\":502,\"msg\":\"native proxy upstream error: {e}\"}}");
+            // reqwest 只显示 "request or response body error"，看不出是客户端中途
+            // 断开、还是上游（NAS）主动断连。把整条 source 链和已转发字节数
+            // 一起带出来，日志里才能区分这两种情况。
+            let mut chain = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                chain += " <- ";
+                chain += &s.to_string();
+                src = s.source();
+            }
+            let sent = body_sent.load(Ordering::Relaxed);
+            crate::ffi::log(&format!(
+                "proxy upstream error: {chain} (path={path} content-length={content_length} body-sent={sent})"
+            ));
+            let msg = serde_json::json!({
+                "code": 502,
+                "msg": format!("native proxy upstream error: {chain}"),
+                "detail": {
+                    "path": path,
+                    "contentLength": content_length,
+                    "bodySent": sent,
+                }
+            })
+            .to_string();
             let head = format!(
                 "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 msg.len()
@@ -832,6 +900,72 @@ mod tests {
         let mut rest = Vec::new();
         c.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty(), "HEAD must not carry a body: {rest:?}");
+
+        let _ = srv.join();
+        stop(lport);
+    }
+
+    /// Regression: upload bodies must be forwarded while the client is still
+    /// sending them. Buffering `Content-Length` bytes first is what killed the
+    /// client on drag-and-drop upload — a multi-GB file asked for a multi-GB
+    /// allocation inside Electron's PartitionAlloc, which crashes with an
+    /// unannounced `int3` instead of returning null.
+    #[test]
+    fn forwards_request_body_without_buffering() {
+        use std::sync::mpsc;
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uport = upstream.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<usize>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = upstream.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+            }
+            // Announce the first slice as soon as it arrives, before the client
+            // has sent the rest of the declared body.
+            let mut first = vec![0u8; 64 * 1024];
+            r.read_exact(&mut first).unwrap();
+            tx.send(first.len()).unwrap();
+            let mut rest = vec![0u8; 256 * 1024 - first.len()];
+            r.read_exact(&mut rest).unwrap();
+            assert!(first.iter().all(|&b| b == 0x5a), "first slice corrupted");
+            assert!(rest.iter().all(|&b| b == 0x5a), "rest corrupted");
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            s.flush().unwrap();
+        });
+
+        let lport = free_port();
+        start(lport, format!("http://127.0.0.1:{uport}")).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let total = 256 * 1024usize;
+        let mut c = TcpStream::connect(("127.0.0.1", lport)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(
+            format!(
+                "POST /v2/file/upload HTTP/1.1\r\nHost: nas\r\nContent-Length: {total}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let first = vec![0x5au8; 64 * 1024];
+        c.write_all(&first).unwrap();
+        c.flush().unwrap();
+
+        // With buffering the upstream sees nothing until all `total` bytes land.
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("proxy buffered the request body instead of streaming it");
+
+        c.write_all(&vec![0x5au8; total - first.len()]).unwrap();
+        c.flush().unwrap();
+        let head = read_head(&mut c).to_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
 
         let _ = srv.join();
         stop(lport);
