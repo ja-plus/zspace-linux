@@ -488,9 +488,19 @@ KEEP_LOGIN_PATCHES = [
      'JSON.stringify(t),{mode:384},x=>{x?console.log("[keep-login] save failed: "+x.message):'
      'console.log("[keep-login] saved session for "+t.user.username)})}catch(x){'
      'console.log("[keep-login] save error: "+x.message)}})(),n?('),
-    ("keep-login-clear",
-     'a.a.dispatch("user/setToken",""),a.a.dispatch("user/setUserName","")',
-     'a.a.dispatch("user/setToken",""),(()=>{try{'
+    # background.js 里 setToken("")+setUserName("") 成对出现两次：
+    #   1) lockNow 弹窗退出路径（后随 setMaster）
+    #   2) 正常登出路径（后随 setNasId）
+    # 短锚点两处都命中，无法安全替换，必须带各自的前缀区分。
+    # 第三处 setToken("")（t.keepLogin||… 启动分支）是单调用，不碰。
+    ("keep-login-clear-1",
+     'topWinOnly:!0}),Il(),vl(),a.a.dispatch("user/setToken",""),a.a.dispatch("user/setUserName","")',
+     'topWinOnly:!0}),Il(),vl(),a.a.dispatch("user/setToken",""),(()=>{try{'
+     'Uu.unlink(i.app.getPath("userData")+"/keep-login.json",()=>{})}catch(x){}})(),'
+     'a.a.dispatch("user/setUserName","")'),
+    ("keep-login-clear-2",
+     'setLoginInfo",{lockNow:!1})),Il(),vl(),a.a.dispatch("user/setToken",""),a.a.dispatch("user/setUserName","")',
+     'setLoginInfo",{lockNow:!1})),Il(),vl(),a.a.dispatch("user/setToken",""),(()=>{try{'
      'Uu.unlink(i.app.getPath("userData")+"/keep-login.json",()=>{})}catch(x){}})(),'
      'a.a.dispatch("user/setUserName","")'),
 ]
@@ -602,6 +612,19 @@ LEGACY = {
         '?(console.log("[memo] drop page toggle after right-click: "+e),!0)'
         ':"hide"==e?',
         'SUP_NEW',
+    )],
+    # native.14x 以前的产物里已打了双击防抖但没有 __trayClickPos，
+    # 升级时需把旧版双击块替换成带 __trayClickPos 的新版。
+    'tray-linux-doubleclick': [(
+        '"linux"==process.platform&&(()=>{let n=Date.now();'
+        'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
+        'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
+        'o=!1,',
+        '"linux"==process.platform&&(this.__trayClickPos=i.screen.getCursorScreenPoint()),'
+        '"linux"==process.platform&&(()=>{let n=Date.now();'
+        'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
+        'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
+        'o=!1,',
     )],
     'tray-popup-pos': [(
         'getTrayPopupPosition(){let e=this.tray.getBounds();'
