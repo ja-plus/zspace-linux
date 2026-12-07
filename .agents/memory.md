@@ -3596,3 +3596,125 @@ Bash 调用里。
   113,281,556 B；SHA256 `20f942dd68d21673b93370e7c70c20b09cc5ef91a50e36177022596319437741`；
   自检全 PASS；包内 `__trayClickPos`×2、`popup anchor click`×1、
   `w.y+w.height-422`×1、`/home/` 托盘入口×1；播放器 SHA256 与本地一致。
+
+## 2026-12-07 拉代码后重打包（native.145）
+
+- 背景：git pull 拉入 e7d7bd8..3c57bb8（托盘白屏/位置修复、上传路径/分片/流式转发、
+  局域网直连、关闭官方自升级等 7 个提交），本地 build/ 只剩 native.133，
+  按记忆最新 rev=144 顺延打 native.145。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.145-1_amd64.deb`
+  SHA256 `3d70d28842812cb44cd553ecb272caa7323e780d0b86a63b0cfc88a8983e856d`，
+  103 MB，Installed-Size 370212 KiB。
+- 验收：自检 A1–C6 全 PASS；解包核对 `uzplayer/zspace-player` SHA256
+  `8505888d32a462691aef99916516c9ec5181a78fb2d2b312ad6157b9bc4c6a03`
+  （与本机 release 一致）。
+- 补丁状态注意：本轮打点时 `tray-linux-doubleclick` / `keep-login-clear`×2 /
+  `font-unify` 四个锚点未命中（skipped），疑与 payload 已被前一轮补丁过的
+  状态有关——native.144 实测正常，非阻塞性，但下次重打需留意锚点是否真丢。
+- 未安装：本轮只打包未装机，待用户确认后安装。
+
+## 2026-12-07 修复 tray-linux-doubleclick 与 keep-login-clear 补丁锚点（native.146）
+
+- 背景：native.145 打包时三处 WARNING：
+  - `tray-linux-doubleclick` anchor not found（真问题）
+  - `keep-login-clear` anchor x2（真问题）
+  - `font-unify` anchor not found（false alarm，字体已打，只是 open-source-notice
+    在 font 新文本后又插了内容，导致幂等检测 `new in src` 失败）
+- 根因分析：
+  1. `tray-linux-doubleclick`：旧载荷已含双击防抖代码（来自旧版补丁），但无
+     `__trayClickPos`；主补丁锚点期待原始未打状态的文本（`e.preventDefault(),o=!1,`），
+     命中不到已打过双击防抖的载荷。
+  2. `keep-login-clear`：短锚点 `setToken("")+setUserName("")` 在 background.js
+     里出现两次（启动分支单 setToken 不算）：topWinOnly 登出路径 +
+     setLoginInfo 登出路径，脚本报 `anchor x2 (skipped)` 拒绝打。
+- 修复（`native/patches/patch_app.py`）：
+  - **tray-linux-doubleclick**：LEGACY 新增升级条目，从
+    「`"linux"==...(()=>{双击防抖})(),o=!1,`」（已打双击、无 __trayClickPos）→
+    「`__trayClickPos=...,"linux"==...(()=>{双击防抖})(),o=!1,`」（完整版）
+  - **keep-login-clear**：拆成两个补丁，各用唯一前缀锚点：
+    - `keep-login-clear-1`：`topWinOnly:!0}),Il(),vl(),...setToken+setUserName`
+    - `keep-login-clear-2`：`setLoginInfo",{lockNow:!1})),Il(),vl(),...`
+  - **font-unify**：不改（false alarm，实际已打且工作正常）
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.146-1_amd64.deb`
+  SHA256 `9d2e8b49585bde4a82d1138e62dbee78605faed21ee8e3eea55b4597f8eb2db0`，
+  103 MB，Installed-Size 370212 KiB。
+- 验收：
+  - 自检 A1–C6 全 PASS
+  - 解包核对：`__trayClickPos`×2（定义+使用）、`keep-login.json` unlink×4
+    （两处写入+两处删除）、`let _zf`×1（字体）均在位
+  - 播放器 SHA256 与本机 release 一致（`8505888d…c6a03`）
+  - 已安装覆盖 native.145
+- 提交：790f3e1 "fix: 修复 tray-linux-doubleclick 与 keep-login-clear 补丁锚点"
+- 影响：后续打包时这两条补丁将正常应用（LEGACY 升级路径 + 两路登出都清缓存）。
+
+## 2026-12-07 托盘弹窗横向定位试修（native.147，由 native.148 修正）
+
+- 背景：截图显示 native.146 下弹窗被放到左侧，尝试让弹窗水平右对齐 workArea。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.147-1_amd64.deb`
+  SHA256 `62c0ed2cb6c485b3cfa8cd8a80217806517ee894d9715937fab56923ff1336d5`，
+  107,926,368 B（103 MiB），Installed-Size 370212 KiB。
+- 验收：自检 A1–C6 全 PASS；包内含右对齐表达式；播放器 SHA256
+  `8505888d32a462691aef99916516c9ec5181a78fb2d2b312ad6157b9bc4c6a03` 与本机 release 一致。
+- 后续截图证实右对齐导致弹窗跑到右侧。日志点击坐标为 `(1866,1018)`，workArea 宽 2560；
+  native.148 恢复按点击 x 居中并保留 workArea 边界夹取。
+- 打包日志的 `font-unify` 锚点告警不影响功能：A31/A32 和字体脚本检查均 PASS。
+
+## 2026-12-07 恢复托盘弹窗点击横向锚点打包（native.148）
+
+- 修复：恢复水平 `x=Math.ceil(clickX-150)` 并夹在 workArea 内；垂直仍按 dock 所在边展开。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.148-1_amd64.deb`
+  SHA256 `67d915078a1d18aacb546c3634eb1f9c33ca4e6ad12e5d2785d347a8b6947414`，
+  107,929,336 B（103 MiB），Installed-Size 370212 KiB。
+- 验收：自检 A1–C6 全 PASS；解包确认点击横向公式和 workArea 边界夹取在包内；
+  包内播放器 SHA256 `8505888d32a462691aef99916516c9ec5181a78fb2d2b312ad6157b9bc4c6a03`
+  与本机 release 一致。
+- 未安装：需要安装 native.148 后根据托盘点击位置实测。
+
+## 2026-12-07 托盘弹窗尺寸改为共用配置（native.149）
+
+- 修复：弹窗尺寸在类实例中统一配置为 300×418 DIP，窗口创建使用这份配置；
+  首次定位读取配置，窗口已存在时读取实际 bounds。居中、贴边与边界夹取均基于
+  实际宽高计算，边缘间距单独定义为 4 DIP。
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.149-1_amd64.deb`
+  SHA256 `2ff8f574729246025aa8fa10ff624551a1eab65ed0d8e1299d43333007a53a11`，
+  107,925,984 B（103 MiB），Installed-Size 370212 KiB。
+- 验收：自检 A1–C6 全 PASS；解包确认尺寸配置、窗口引用、实际 bounds 读取、动态居中
+  与边界夹取表达式均在包内；包内播放器 SHA256 与本机 release 一致
+  (`8505888d32a462691aef99916516c9ec5181a78fb2d2b312ad6157b9bc4c6a03`)。
+- 该包后来被安装；回退时确认系统仍运行 native.149。
+
+## 2026-12-07 回退托盘定位试改
+
+- 按用户要求，`native/patches/patch_app.py` 已恢复到本轮开始前的仓库状态；定位公式回到
+  native.146 使用的点击 x 锚点与固定 300×418 窗口公式。
+- 已生成回退包：`build/com.zspace.native.spark_2.46.2026101501+native.150-1_amd64.deb`
+  SHA256 `cb0eefa4d43be7c13c7a4847a0285e012bb63fa5d3d04594d2c6d881bbd951be`，
+  107,927,556 B（103 MiB），Installed-Size 370212 KiB。
+- 自检 A1–C6 全 PASS；解包确认包内恢复点击 x 公式，播放器 SHA256 与本机 release 一致。
+- 安装未完成：当前客户端仍为 native.149；`sudo -n dpkg -i` 因需要密码失败。
+  用户需从仓库根目录在 Claude Code 输入 `! sudo dpkg -i ./build/com.zspace.native.spark_2.46.2026101501+native.150-1_amd64.deb`，
+  再完全退出并重启客户端，回退才会对运行中的程序生效。
+- native.147 右对齐版本不应作为回退版本使用。
+
+## 2026-12-07 托盘弹窗错位：X11 指针缓存
+
+- Deepin/X11 实测：StatusNotifier 发送 `Activate(0,0)`，Electron 33.3.1 的 click
+  位置和 `Tray.getBounds()` 都是零；光标移到其他应用后，`getCursorScreenPoint()`
+  仍可能返回上一个位置。横向固定右对齐或调整弹窗宽度不能修正这个锚点。
+- Linux 单击在事件到达时直接用 libX11 `XQueryPointer` 取根窗口坐标，按当前屏幕
+  的原生原点、DIP 原点和缩放换算一次；X11 不可用时保留 Electron 回退。
+  首次打开与重开使用同一定位逻辑，隐藏预载不保留点击坐标，双击取消待执行的单击。
+- 验证：独立 X11 查询与 `xdotool` 一致；几何及点击行为回归 11/11；
+  工作区载荷和已装 native.149 的副本都能升级，重复打补丁不变。
+  新增 A51/A52 校验定位脚本和注入锚点。未打包、未安装，修复版真机复测未完成。
+
+## 2026-12-07 托盘定位修复打包（native.151）
+
+- 产物：`build/com.zspace.native.spark_2.46.2026101501+native.151-1_amd64.deb`，
+  107,933,852 B（约 103 MiB）；Installed-Size 370220 KiB。
+  SHA256 `2543e618ac2d4402e1880f49c2c79ab35e13a5c558742cd2781139a948024090`。
+- 自检 71 项全 PASS，含 A51/A52。解包确认所有托盘锚点各一次、定位脚本与源码一致、
+  两个 JS 文件语法通过；包内播放器 SHA256
+  `8505888d32a462691aef99916516c9ec5181a78fb2d2b312ad6157b9bc4c6a03` 与本机 release 一致。
+- 提权安装被执行权限拦截，`dpkg-query` 确认当前仍是 `2.46.2026101501+native.149-1`。
+  修复版尚未安装，托盘弹窗的真机位置待验证。
