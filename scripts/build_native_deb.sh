@@ -382,6 +382,8 @@ if [ -n "$PAYLOAD_DIR" ]; then
     # 让服务器永远回「无更新」，设置面板不再出现「发现新版本」入口。
     expect A49 "关闭官方更新检查补丁已打" bash -c "[ \"\$(grep -oF '[upgrade] official app update check suppressed' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     expect A50 "更新检查 URL 过滤在位" grep -qF '*://upgrade.zenithspace.net/upgrade_server/v2/check_upgrade*' "$FILES_DIR/app/background.js"
+    expect A51 "托盘定位脚本随包" cmp -s "$ROOT/native/patches/tray-position.js" "$FILES_DIR/app/zs-tray-position.js"
+    expect A52 "托盘点击取点、定位、新建和重开补丁已打" python3 -I "$ROOT/native/test/check-tray-patch.py" "$FILES_DIR/app/background.js"
     # 笔记窗：capture 阶段截断页面自己的 contextmenu（否则收起态小条会被页面切成三个图标）
     expect A33 "笔记窗屏蔽页面右键处理器" bash -c "[ \"\$(grep -oF 'e.button&&e.stopPropagation()' '$FILES_DIR/app/background.js' | wc -l)\" = 1 ]"
     # 笔记窗收起：尺寸+位置必须一次 setBounds 下发（分两步会被 WM 按旧宽度夹回屏幕内，

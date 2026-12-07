@@ -34,6 +34,8 @@ Usage:
      download/install the Windows package. In the main process we rewrite that
      request's app_version to V99 so the server always answers "no update"
      (see UPGRADE_PATCHES).
+ 13. Install zs-tray-position.js for the Linux tray popup (fresh X11 click
+     coordinates and display-aware placement).
 
 Idempotent. Validates JS syntax before writing when a JS engine is available
 (`ZS_NODE` env, or `node` in PATH; the Electron binary works with
@@ -172,12 +174,26 @@ MOUNT_PATCHES = [
 # attached with setContextMenu(). Attach the same template the right-click
 # handler builds, and rebuild it when the login state flips (menu labels cannot
 # be dynamic, they are snapshotted at build time).
-#
-# NOTE: inside createTray() the identifier `r` is `this.exitApp`, NOT the
-# logger (`r.a` lives in other scopes). Logging with r.a here throws
-# "Cannot read properties of undefined (reading 'info')", which aborts
-# createTray() before any tray.on(...) is registered — that is exactly the
-# "tray right-click does nothing" bug. Use console.log instead.
+# Inside createTray(), `r` is this.exitApp, not the logger; use console.log.
+TRAY_POSITION = 'require("./zs-tray-position.js")'
+TRAY_CLICK = 'this.tray.on("click",e=>{e&&e.preventDefault&&e.preventDefault(),'
+TRAY_TOGGLE = (
+    'let e=""!=a.a.state.user.token&&""!=a.a.state.nas.nasId;'
+    'this.trayMsgWindow&&this.trayMsgWindow.isVisible()?this.trayMsgWindow.hide():'
+    'e&&global.sessionStorage.allowSync?n({anchor}):this.showMainWindow()'
+)
+TRAY_CLICK_TAIL = 'o=!1,setTimeout(()=>{if(!o){' + TRAY_TOGGLE.format(anchor='') + '}},300)})'
+OLD_TRAY_DOUBLE = (
+    '"linux"==process.platform&&(()=>{let n=Date.now();'
+    'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
+    'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
+)
+OLD_TRAY_ANCHOR = '"linux"==process.platform&&(this.__trayClickPos=i.screen.getCursorScreenPoint()),'
+OLD_TRAY_SHOW = (
+    'n=()=>{if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
+    'let t=e.x,n=e.y;this.trayMsgWindow.show(),this.trayMsgWindow.setPosition(t,n)}'
+)
+
 TRAY_PATCHES = [
     ("tray-linux-menu",
      'this.tray.on("right-click",()=>{',
@@ -211,19 +227,17 @@ TRAY_PATCHES = [
     ("tray-rightclick-sync-item",
      'if(e&&"win32"==process.platform){',
      'if(e&&("win32"==process.platform||"linux"==process.platform)){'),
-    # Linux: the tray backend does not emit "double-click"; two fast clicks are
-    # what the user does. Treat the 2nd click within the DE double-click window
-    # as a double-click and show the main window.
-    # 同一处顺手记录点击瞬间的光标位置：官方 click 处理器有 300 ms 延时，
-    # 等 n() 真正 show 时鼠标可能已经移开（日志里点托盘却记到屏幕中间）。
+    # StatusNotifier activation has no usable position on DDE. Capture a fresh
+    # point before the single-click delay, and keep it in that click's closure.
+    # A second activation cancels the pending single click on Linux.
     ("tray-linux-doubleclick",
-     'this.tray.on("click",e=>{e&&e.preventDefault&&e.preventDefault(),o=!1,',
-     'this.tray.on("click",e=>{e&&e.preventDefault&&e.preventDefault(),'
-     '"linux"==process.platform&&(this.__trayClickPos=i.screen.getCursorScreenPoint()),'
-     '"linux"==process.platform&&(()=>{let n=Date.now();'
-     'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
-     'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
-     'o=!1,'),
+     TRAY_CLICK + TRAY_CLICK_TAIL,
+     TRAY_CLICK[:-1] + ';if("linux"==process.platform){'
+     'if(this.__zsTrayClickTimer){clearTimeout(this.__zsTrayClickTimer),'
+     'this.__zsTrayClickTimer=null,this.trayMsgWindow&&this.trayMsgWindow.hide(),c();return}'
+     f'const tray=this.tray,anchor={TRAY_POSITION}.captureAnchor(i.screen);'
+     'this.__zsTrayClickTimer=setTimeout(()=>{this.__zsTrayClickTimer=null;if(this.tray!==tray)return;'
+     + TRAY_TOGGLE.format(anchor='anchor') + '},400);return}' + TRAY_CLICK_TAIL),
     # 快捷笔记右键：只要「弹一个菜单」，别再动置顶标记。
     #
     # 排查结论（native.16）：
@@ -375,35 +389,27 @@ TRAY_PATCHES = [
      'if("linux"==process.platform){let p=i.screen.getCursorScreenPoint();'
      'e={x:p.x,y:p.y,width:0,height:0}}'
      'let t,n=Math.round(e.x+e.width/2-145);'),
-    # Linux 下 Tray.getBounds() 不可信（有的桌面返回 0,0,0,0，有的返回停在原点的
-    # 小矩形），官方公式会把弹窗放到屏幕左上角/别处。native.13 先用光标当锚点，
-    # 但 DDE 的托盘图标可能在上拉面板里、且官方 click 处理器有 300 ms 延时，
-    # 取到的 y 可能在屏幕中部，官方「弹窗底边=光标 y」会把 418 高的面板顶到顶部
-    # （native.144 实测 1000,88 → 物理 1500,132）。现在改为按 dock 所在边定位。
+    # Hidden preloads may happen minutes after a click. They don't sample the
+    # pointer or retain any click position; the next activation sets the bounds.
     ("tray-popup-pos",
-     'getTrayPopupPosition(){let e=this.tray.getBounds();'
-     'if("linux"==process.platform){let p=i.screen.getCursorScreenPoint();'
-     'console.log("[tray] popup anchor cursor "+p.x+","+p.y+" bounds="+JSON.stringify(e));'
-     'e={x:p.x,y:p.y,width:0,height:32}}'
-     'const t=i.screen.getAllDisplays(),',
-     # native.144：光标锚定还不够。DDE 的托盘图标可能位于 dock 上方的展开面板里，
-     # 点击位置在 workArea 中间，官方公式「弹窗底边=光标 y」会把 418 高的面板顶到
-     # 屏幕最上面（实测 createTrayWin 1000,88 → 物理 1500,132）。改成按 dock 所在
-     # 边定位：底部/右侧 dock 一律贴 workArea 右下角并向上展开，水平仍以点击位置居中
-     # （夹在 workArea 内）；顶部 dock 贴顶部，左侧 dock 贴左侧。
-     'getTrayPopupPosition(){let e=this.tray.getBounds();'
-     'if("linux"==process.platform){'
-     'let p=this.__trayClickPos||i.screen.getCursorScreenPoint(),'
-     'd=i.screen.getDisplayNearestPoint(p),b=d.bounds,w=d.workArea;'
-     'console.log("[tray] popup anchor click "+p.x+","+p.y'
-     '+ " workArea="+JSON.stringify(w));'
-     'let x=Math.ceil(p.x-150),y=w.y+w.height-422;'
-     'w.y>b.y&&(y=w.y+4);'
-     'w.x>b.x&&(x=w.x+4);'
-     'w.x+w.width<b.x+b.width&&(x=w.x+w.width-304);'
-     'x<w.x+4&&(x=w.x+4),x+300>w.x+w.width-4&&(x=w.x+w.width-304);'
-     'return{x:x,y:y}}'
-     'const t=i.screen.getAllDisplays(),'),
+     'getTrayPopupPosition(){const e=this.tray.getBounds(),t=i.screen.getAllDisplays(),',
+     'getTrayPopupPosition(anchor){'
+     f'if("linux"==process.platform)return {TRAY_POSITION}.popupBounds(i.screen,anchor);'
+     'const e=this.tray.getBounds(),t=i.screen.getAllDisplays(),'),
+    ("tray-popup-create",
+     'async createPopupWindow(e=!1){',
+     'async createPopupWindow(e=!1,anchor){'),
+    ("tray-popup-bounds",
+     'const s=this.getTrayPopupPosition();let a=s.x,c=s.y;r.a.info("createTrayWin",a,c),'
+     'this.trayMsgWindow=new i.BrowserWindow({width:300,height:418,show:e,x:a,y:c,',
+     'const s=this.getTrayPopupPosition(anchor);let a=s.x,c=s.y;r.a.info("createTrayWin",a,c),'
+     'this.trayMsgWindow=new i.BrowserWindow({width:s.width||300,height:s.height||418,'
+     'show:"linux"!=process.platform&&e,x:a,y:c,'),
+    ("tray-popup-initial-show",
+     'global.sessionStorage.trayWinOpenTime=(new Date).getTime()}closePopupWindow(){',
+     'global.sessionStorage.trayWinOpenTime=(new Date).getTime(),'
+     f'"linux"==process.platform&&e&&{TRAY_POSITION}.showPopup(this.trayMsgWindow,s)'
+     '}closePopupWindow(){'),
     # 白屏根因（NAS Web 2.3.2026101601 实测）：
     # `/home/syncTray` 现在返回的是 apphome_autoBackup 那套 SPA，它的 router
     # base 是 `/apphome_autoBackup/`，而 location 是 `/home/syncTray`，路由永远
@@ -436,20 +442,14 @@ TRAY_PATCHES = [
      'return false})()")'
      '.then(d=>{d||(++tries<80&&setTimeout(hit,250))})'
      '.catch(()=>{++tries<80&&setTimeout(hit,250)})};setTimeout(hit,300)})(),'),
-    # 位置：弹窗每 10 分钟在「当时的光标位置」重建一次并隐藏；点击托盘时
-    # 官方顺序是 show() → setPosition()，KWin 在窗口刚映射时会丢掉这次移动，
-    # 弹窗就停在重建时的位置（日志里常见右上角 1117,90）。先移动再 show，
-    # 并在映射后 50 ms 再补一次，确保最终落点就在托盘图标旁。
     ("tray-show-position",
-     'n=()=>{if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
-     'let t=e.x,n=e.y;'
-     'this.trayMsgWindow.show(),this.trayMsgWindow.setPosition(t,n)}',
-     'n=()=>{if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
-     'let t=e.x,n=e.y;'
-     'try{this.trayMsgWindow.setPosition(t,n)}catch(x){}'
-     'this.trayMsgWindow.show(),'
-     'setTimeout(()=>{try{this.trayMsgWindow&&'
-     'this.trayMsgWindow.setPosition(t,n)}catch(x){}},50)}'),
+     OLD_TRAY_SHOW + 'else this.createPopupWindow(!0)}',
+     'n=anchor=>{if("linux"==process.platform){'
+     f'if(this.trayMsgWindow){TRAY_POSITION}.showPopup(this.trayMsgWindow,this.getTrayPopupPosition(anchor));'
+     'else this.createPopupWindow(!0,anchor);return}'
+     'if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
+     'this.trayMsgWindow.show(),this.trayMsgWindow.setPosition(e.x,e.y)}'
+     'else this.createPopupWindow(!0)}'),
 ]
 
 
@@ -613,27 +613,53 @@ LEGACY = {
         ':"hide"==e?',
         'SUP_NEW',
     )],
-    # native.14x 以前的产物里已打了双击防抖但没有 __trayClickPos，
-    # 升级时需把旧版双击块替换成带 __trayClickPos 的新版。
-    'tray-linux-doubleclick': [(
-        '"linux"==process.platform&&(()=>{let n=Date.now();'
-        'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
-        'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
-        'o=!1,',
-        '"linux"==process.platform&&(this.__trayClickPos=i.screen.getCursorScreenPoint()),'
-        '"linux"==process.platform&&(()=>{let n=Date.now();'
-        'if(n-(this.__lc||0)<400){this.__lc=0,o=!0,'
-        'console.log("[tray] double-click -> show app"),c()}else this.__lc=n})(),'
-        'o=!1,',
-    )],
+    # Accept the previous click handlers and the tray geometries in local payloads.
+    'tray-linux-doubleclick': [
+        (TRAY_CLICK + prefix + OLD_TRAY_DOUBLE + TRAY_CLICK_TAIL, None)
+        for prefix in (OLD_TRAY_ANCHOR, '')
+    ],
     'tray-popup-pos': [(
         'getTrayPopupPosition(){let e=this.tray.getBounds();'
         '"linux"==process.platform&&(!e||0==e.width&&0==e.height)&&(()=>{'
         'let p=i.screen.getCursorScreenPoint();'
         'e={x:p.x,y:p.y,width:0,height:0},'
         'console.log("[tray] popup anchored at cursor "+p.x+","+p.y)})();'
-        'const t=i.screen.getAllDisplays(),',
-        'POPUP_NEW',
+        'const t=i.screen.getAllDisplays(),', None,
+    ), (
+        'getTrayPopupPosition(){let e=this.tray.getBounds();'
+        'if("linux"==process.platform){let p=i.screen.getCursorScreenPoint();'
+        'console.log("[tray] popup anchor cursor "+p.x+","+p.y+" bounds="+JSON.stringify(e));'
+        'e={x:p.x,y:p.y,width:0,height:32}}const t=i.screen.getAllDisplays(),', None,
+    ), (
+        'getTrayPopupPosition(){let e=this.tray.getBounds();if("linux"==process.platform){'
+        'let p=this.__trayClickPos||i.screen.getCursorScreenPoint(),'
+        'd=i.screen.getDisplayNearestPoint(p),b=d.bounds,w=d.workArea;'
+        'console.log("[tray] popup anchor click "+p.x+","+p.y+ " workArea="+JSON.stringify(w));'
+        'let x=Math.ceil(p.x-150),y=w.y+w.height-422;w.y>b.y&&(y=w.y+4);'
+        'w.x>b.x&&(x=w.x+4);w.x+w.width<b.x+b.width&&(x=w.x+w.width-304);'
+        'x<w.x+4&&(x=w.x+4),x+300>w.x+w.width-4&&(x=w.x+w.width-304);'
+        'return{x:x,y:y}}const t=i.screen.getAllDisplays(),', None,
+    ), (
+        # native.149, the local dynamic-size experiment.
+        'getTrayPopupPosition(){let e=this.tray.getBounds();if("linux"==process.platform){'
+        'let p=this.__trayClickPos||i.screen.getCursorScreenPoint(),'
+        'd=i.screen.getDisplayNearestPoint(p),b=d.bounds,w=d.workArea,'
+        'q=this.trayMsgWindow&&!this.trayMsgWindow.isDestroyed()?this.trayMsgWindow.getBounds():this.trayPopupSize,g=4;'
+        'console.log("[tray] popup anchor click "+p.x+","+p.y+ " workArea="+JSON.stringify(w)+" popup="+q.width+"x"+q.height);'
+        'let x=Math.ceil(p.x-q.width/2),y=w.y+w.height-q.height-g;w.y>b.y&&(y=w.y+g);'
+        'w.x>b.x&&(x=w.x+g);w.x+w.width<b.x+b.width&&(x=w.x+w.width-q.width-g);'
+        'x<w.x+g&&(x=w.x+g),x+q.width>w.x+w.width-g&&(x=w.x+w.width-q.width-g);'
+        'return{x:x,y:y}}const t=i.screen.getAllDisplays(),', None,
+    )],
+    'tray-popup-bounds': [(
+        'const s=this.getTrayPopupPosition();let a=s.x,c=s.y;r.a.info("createTrayWin",a,c),'
+        'this.trayMsgWindow=new i.BrowserWindow({width:this.trayPopupSize.width,height:this.trayPopupSize.height,show:e,x:a,y:c,', None,
+    )],
+    'tray-show-position': [(
+        'n=()=>{if(this.trayMsgWindow){const e=this.getTrayPopupPosition();'
+        'let t=e.x,n=e.y;try{this.trayMsgWindow.setPosition(t,n)}catch(x){}'
+        'this.trayMsgWindow.show(),setTimeout(()=>{try{this.trayMsgWindow&&'
+        'this.trayMsgWindow.setPosition(t,n)}catch(x){}},50)}else this.createPopupWindow(!0)}', None,
     )],
 }
 
@@ -753,7 +779,7 @@ def apply_patches(tag, patches):
     results = []
     for name, old, new in patches:
         for lo, ln in LEGACY.get(name, []):
-            if ln in ('TRAY_NEW', 'MEMO_NEW', 'POPUP_NEW', 'CTX_NEW', 'SUP_NEW'):
+            if ln in (None, 'TRAY_NEW', 'MEMO_NEW', 'CTX_NEW', 'SUP_NEW'):
                 ln = new
             if lo in src and lo != ln:
                 src = src.replace(lo, ln, 1)
@@ -834,6 +860,12 @@ def install_notice():
     print(f'[notice] installed {dst} ({os.path.getsize(dst)} bytes)')
 
 
+def install_tray_position():
+    """Ship the tray geometry helper next to the main-process bundle."""
+    shutil.copyfile(os.path.join(HERE, 'tray-position.js'),
+                    os.path.join(APP, 'zs-tray-position.js'))
+
+
 def install_so():
     if not SO_SRC:
         print('[so] no source given, skip')
@@ -907,6 +939,7 @@ if __name__ == '__main__':
     strip_win32_bindings()
     install_fontfix()
     install_notice()
+    install_tray_position()
     install_so()
     install_player()
     install_sync()
